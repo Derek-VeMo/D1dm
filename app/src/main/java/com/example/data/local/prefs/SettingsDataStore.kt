@@ -1,0 +1,78 @@
+package com.example.data.local.prefs
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.example.domain.model.AppSettings
+import com.example.domain.model.SearchEngineOption
+import com.example.domain.model.ThemeMode
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "d1dm_settings"
+)
+
+class SettingsDataStore(private val context: Context) {
+
+    private object Keys {
+        val SEARCH_ENGINE = stringPreferencesKey("search_engine")
+        val MAX_CONNECTIONS = intPreferencesKey("max_connections")
+        val MAX_CONCURRENT_DOWNLOADS = intPreferencesKey("max_concurrent_downloads")
+        val SPEED_LIMIT_KBPS = intPreferencesKey("speed_limit_kbps")
+        val WIFI_ONLY_DEFAULT = booleanPreferencesKey("wifi_only_default")
+        val ADBLOCK_ENABLED = booleanPreferencesKey("adblock_enabled")
+        val BLOCK_POPUPS = booleanPreferencesKey("block_popups")
+        val THEME_MODE = stringPreferencesKey("theme_mode")
+    }
+
+    val settings: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
+        AppSettings(
+            searchEngine = SearchEngineOption.fromId(prefs[Keys.SEARCH_ENGINE]),
+            maxConnections = (prefs[Keys.MAX_CONNECTIONS] ?: 8).coerceIn(1, 16),
+            maxConcurrentDownloads = (prefs[Keys.MAX_CONCURRENT_DOWNLOADS] ?: 2).coerceIn(1, 4),
+            speedLimitKBps = (prefs[Keys.SPEED_LIMIT_KBPS] ?: 0).coerceAtLeast(0),
+            wifiOnlyDefault = prefs[Keys.WIFI_ONLY_DEFAULT] ?: false,
+            adBlockEnabled = prefs[Keys.ADBLOCK_ENABLED] ?: true,
+            blockPopups = prefs[Keys.BLOCK_POPUPS] ?: true,
+            themeMode = ThemeMode.fromId(prefs[Keys.THEME_MODE])
+        )
+    }
+
+    suspend fun setSearchEngine(option: SearchEngineOption) {
+        context.settingsDataStore.edit { it[Keys.SEARCH_ENGINE] = option.id }
+    }
+
+    suspend fun setMaxConnections(count: Int) {
+        context.settingsDataStore.edit { it[Keys.MAX_CONNECTIONS] = count.coerceIn(1, 16) }
+    }
+
+    suspend fun setMaxConcurrentDownloads(count: Int) {
+        context.settingsDataStore.edit { it[Keys.MAX_CONCURRENT_DOWNLOADS] = count.coerceIn(1, 4) }
+    }
+
+    suspend fun setSpeedLimitKBps(kbps: Int) {
+        context.settingsDataStore.edit { it[Keys.SPEED_LIMIT_KBPS] = kbps.coerceAtLeast(0) }
+    }
+
+    suspend fun setWifiOnlyDefault(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.WIFI_ONLY_DEFAULT] = enabled }
+    }
+
+    suspend fun setAdBlockEnabled(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.ADBLOCK_ENABLED] = enabled }
+    }
+
+    suspend fun setBlockPopups(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.BLOCK_POPUPS] = enabled }
+    }
+
+    suspend fun setThemeMode(mode: ThemeMode) {
+        context.settingsDataStore.edit { it[Keys.THEME_MODE] = mode.id }
+    }
+}

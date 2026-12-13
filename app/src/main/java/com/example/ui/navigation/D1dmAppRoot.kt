@@ -1,0 +1,274 @@
+package com.example.ui.navigation
+
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Public
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavDestination.Companion.hasRoute
+import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import com.example.core.di.AppContainer
+import com.example.ui.browser.BrowserScreen
+import com.example.ui.browser.BrowserViewModel
+import com.example.ui.browser.WebViewPool
+import com.example.ui.downloads.DownloadsScreen
+import com.example.ui.downloads.DownloadsViewModel
+import com.example.ui.settings.SettingsScreen
+import com.example.ui.settings.SettingsViewModel
+import kotlinx.serialization.Serializable
+
+@Serializable
+object BrowserRoute
+
+@Serializable
+object DownloadsRoute
+
+@Serializable
+object SettingsRoute
+
+private data class TopLevelDestination(
+    val route: Any,
+    val label: String,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector,
+    val testTag: String
+)
+
+@Composable
+fun D1dmAppRoot(container: AppContainer) {
+    val browserViewModel: BrowserViewModel = viewModel(
+        factory = BrowserViewModel.factory(
+            browserRepository = container.browserRepository,
+            downloadRepository = container.downloadRepository,
+            settingsRepository = container.settingsRepository,
+            adBlocker = container.adBlocker,
+            mediaSniffer = container.mediaSniffer,
+            hlsDashDownloader = container.hlsDashDownloader,
+            segmentedDownloader = container.segmentedDownloader
+        )
+    )
+    val downloadsViewModel: DownloadsViewModel = viewModel(
+        factory = DownloadsViewModel.factory(
+            downloadRepository = container.downloadRepository,
+            settingsRepository = container.settingsRepository,
+            storageManager = container.storageManager
+        )
+    )
+    val settingsViewModel: SettingsViewModel = viewModel(
+        factory = SettingsViewModel.factory(container.settingsRepository)
+    )
+
+    val activeDownloadsCount by remember(downloadsViewModel) {
+        downloadsViewModel.uiState
+            .map { state -> state.downloads.count { it.status.isActive } }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = 0)
+
+    val webViewPool = remember(container) {
+        WebViewPool(
+            adBlocker = container.adBlocker,
+            mediaSniffer = container.mediaSniffer,
+            onPageState = { tabId, url, title, loading, progress, canBack, canForward, finished ->
+                browserViewModel.onPageUpdated(
+                    tabId = tabId,
+                    url = url,
+                    title = title,
+                    isLoading = loading,
+                    progress = progress,
+                    canGoBack = canBack,
+                    canGoForward = canForward,
+                    recordHistoryOnFinish = finished
+                )
+            },
+            onDownloadTriggered = { url, disp, mime ->
+                browserViewModel.promptDownload(url, disp, mime)
+            },
+            onAdBlocked = { browserViewModel.incrementBlockedAd() },
+            onPopupBlocked = { browserViewModel.incrementBlockedPopup() },
+            onOpenNewTab = { url, incognito ->
+                browserViewModel.createTab(isIncognito = incognito, initialUrl = url)
+            },
+            isAdBlockEnabled = { browserViewModel.adBlockEnabledFlag },
+            isPopupBlockEnabled = { browserViewModel.blockPopupsFlag }
+        )
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { webViewPool.destroyAll() }
+    }
+
+    val destinations = remember {
+        listOf(
+            TopLevelDestination(
+                route = BrowserRoute,
+                label = "Navegador",
+                selectedIcon = Icons.Filled.Public,
+                unselectedIcon = Icons.Outlined.Public,
+                testTag = "nav_browser"
+            ),
+            TopLevelDestination(
+                route = DownloadsRoute,
+                label = "Descargas",
+                selectedIcon = Icons.Filled.Download,
+                unselectedIcon = Icons.Outlined.Download,
+                testTag = "nav_downloads"
+            ),
+            TopLevelDestination(
+                route = SettingsRoute,
+                label = "Ajustes",
+                selectedIcon = Icons.Filled.Settings,
+                unselectedIcon = Icons.Outlined.Settings,
+                testTag = "nav_settings"
+            )
+        )
+    }
+
+    val navController = rememberNavController()
+    val backStackEntry by navController.currentBackStackEntryAsState()
+    val currentDestination = backStackEntry?.destination
+
+    val navigateTopLevel: (Any) -> Unit = { target ->
+        navController.navigate(target) {
+            popUpTo(navController.graph.findStartDestination().id) {
+                saveState = true
+            }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val useRail = maxWidth >= 600.dp
+
+        Scaffold(
+            contentWindowInsets = WindowInsets.safeDrawing,
+            bottomBar = {
+                if (!useRail) {
+                    NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                        destinations.forEach { dest ->
+                            val selected = currentDestination?.hasRoute(dest.route::class) == true
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = { navigateTopLevel(dest.route) },
+                                icon = {
+                                    DestinationIcon(
+                                        dest = dest,
+                                        selected = selected,
+                                        activeDownloadsCount = activeDownloadsCount
+                                    )
+                                },
+                                label = { Text(dest.label) },
+                                modifier = Modifier.testTag(dest.testTag)
+                            )
+                        }
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                if (useRail) {
+                    NavigationRail(containerColor = MaterialTheme.colorScheme.surface) {
+                        destinations.forEach { dest ->
+                            val selected = currentDestination?.hasRoute(dest.route::class) == true
+                            NavigationRailItem(
+                                selected = selected,
+                                onClick = { navigateTopLevel(dest.route) },
+                                icon = {
+                                    DestinationIcon(
+                                        dest = dest,
+                                        selected = selected,
+                                        activeDownloadsCount = activeDownloadsCount
+                                    )
+                                },
+                                label = { Text(dest.label) },
+                                modifier = Modifier.testTag(dest.testTag)
+                            )
+                        }
+                    }
+                }
+
+                NavHost(
+                    navController = navController,
+                    startDestination = BrowserRoute,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    composable<BrowserRoute> {
+                        BrowserScreen(
+                            viewModel = browserViewModel,
+                            webViewPool = webViewPool
+                        )
+                    }
+                    composable<DownloadsRoute> {
+                        DownloadsScreen(viewModel = downloadsViewModel)
+                    }
+                    composable<SettingsRoute> {
+                        SettingsScreen(viewModel = settingsViewModel)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DestinationIcon(
+    dest: TopLevelDestination,
+    selected: Boolean,
+    activeDownloadsCount: Int
+) {
+    val iconVector = if (selected) dest.selectedIcon else dest.unselectedIcon
+    if (dest.route == DownloadsRoute && activeDownloadsCount > 0) {
+        BadgedBox(
+            badge = {
+                Badge(
+                    containerColor = MaterialTheme.colorScheme.secondary,
+                    contentColor = MaterialTheme.colorScheme.onSecondary
+                ) {
+                    Text(activeDownloadsCount.toString())
+                }
+            }
+        ) {
+            Icon(imageVector = iconVector, contentDescription = dest.label)
+        }
+    } else {
+        Icon(imageVector = iconVector, contentDescription = dest.label)
+    }
+}

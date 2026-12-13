@@ -1,0 +1,6 @@
+{
+  "name": "D1dm",
+  "description": "Minimalist Android web browser and multi-segment download manager with media detection and HLS/DASH support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

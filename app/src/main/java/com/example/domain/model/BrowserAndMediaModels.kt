@@ -1,0 +1,142 @@
+package com.example.domain.model
+
+enum class SearchEngineOption(
+    val id: String,
+    val displayName: String,
+    val searchTemplate: String,
+    val homeUrl: String
+) {
+    DUCKDUCKGO(
+        id = "duckduckgo",
+        displayName = "DuckDuckGo",
+        searchTemplate = "https://duckduckgo.com/?q=%s",
+        homeUrl = "https://duckduckgo.com/"
+    ),
+    GOOGLE(
+        id = "google",
+        displayName = "Google",
+        searchTemplate = "https://www.google.com/search?q=%s",
+        homeUrl = "https://www.google.com/"
+    ),
+    BRAVE(
+        id = "brave",
+        displayName = "Brave Search",
+        searchTemplate = "https://search.brave.com/search?q=%s",
+        homeUrl = "https://search.brave.com/"
+    ),
+    BING(
+        id = "bing",
+        displayName = "Bing",
+        searchTemplate = "https://www.bing.com/search?q=%s",
+        homeUrl = "https://www.bing.com/"
+    ),
+    STARTPAGE(
+        id = "startpage",
+        displayName = "Startpage",
+        searchTemplate = "https://www.startpage.com/do/search?q=%s",
+        homeUrl = "https://www.startpage.com/"
+    );
+
+    companion object {
+        fun fromId(id: String?): SearchEngineOption =
+            entries.firstOrNull { it.id == id } ?: DUCKDUCKGO
+    }
+}
+
+enum class ThemeMode(val id: String, val displayName: String) {
+    SYSTEM("system", "Sistema"),
+    LIGHT("light", "Claro"),
+    DARK("dark", "Oscuro");
+
+    companion object {
+        fun fromId(id: String?): ThemeMode =
+            entries.firstOrNull { it.id == id } ?: SYSTEM
+    }
+}
+
+data class AppSettings(
+    val searchEngine: SearchEngineOption = SearchEngineOption.DUCKDUCKGO,
+    val maxConnections: Int = 8,
+    val maxConcurrentDownloads: Int = 2,
+    val speedLimitKBps: Int = 0,
+    val wifiOnlyDefault: Boolean = false,
+    val adBlockEnabled: Boolean = true,
+    val blockPopups: Boolean = true,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM
+)
+
+data class BrowserTab(
+    val id: String,
+    val title: String,
+    val url: String,
+    val isIncognito: Boolean = false,
+    val isDesktopMode: Boolean = false,
+    val isLoading: Boolean = false,
+    val progress: Int = 0,
+    val canGoBack: Boolean = false,
+    val canGoForward: Boolean = false
+)
+
+data class BookmarkItem(
+    val id: Long = 0,
+    val title: String,
+    val url: String,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+data class HistoryItem(
+    val id: Long = 0,
+    val title: String,
+    val url: String,
+    val visitedAt: Long = System.currentTimeMillis()
+)
+
+data class StreamVariant(
+    val label: String,
+    val url: String,
+    val bandwidth: Long = 0L,
+    val width: Int = 0,
+    val height: Int = 0,
+    val codecs: String? = null,
+    val isAudioOnly: Boolean = false,
+    val audioUrl: String? = null
+)
+
+data class MediaCandidate(
+    val id: String,
+    val url: String,
+    val title: String,
+    val mimeType: String,
+    val sizeBytes: Long = -1L,
+    val format: StreamFormat = StreamFormat.DIRECT,
+    val sourcePageUrl: String = "",
+    val headers: Map<String, String> = emptyMap(),
+    val variants: List<StreamVariant> = emptyList(),
+    val durationSec: Double = 0.0,
+    val width: Int = 0,
+    val height: Int = 0,
+    val isPlaying: Boolean = false,
+    val isShortOrGif: Boolean = false,
+    val detectedAt: Long = System.currentTimeMillis()
+) {
+    val qualityBadge: String?
+        get() = when {
+            height > 0 -> "${height}p"
+            variants.isNotEmpty() -> variants.firstOrNull { it.height > 0 }?.let { "${it.height}p+" }
+            else -> null
+        }
+
+    val durationBadge: String?
+        get() {
+            if (durationSec <= 0.0) return null
+            val totalSec = durationSec.toInt()
+            val h = totalSec / 3600
+            val m = (totalSec % 3600) / 60
+            val s = totalSec % 60
+            return if (h > 0) {
+                String.format("%d:%02d:%02d", h, m, s)
+            } else {
+                String.format("%d:%02d", m, s)
+            }
+        }
+}
