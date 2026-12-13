@@ -9,6 +9,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
   build:
@@ -18,6 +19,8 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -29,13 +32,25 @@ jobs:
       - name: Grant Execute Permission to Gradlew
         run: chmod +x gradlew
 
-      - name: Restore Debug Keystore
+      - name: Prepare Android SDK & Accept Licenses
+        run: |
+          if [ -n "$ANDROID_HOME" ]; then
+            sudo chown -R $USER:$USER "$ANDROID_HOME" || true
+            mkdir -p "$ANDROID_HOME/licenses"
+            echo -e "\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n84831b874564e6ba66664d573fb5224f77d4b314\nd97544457630a1e3b62914e636f4fb1508288986" > "$ANDROID_HOME/licenses/android-sdk-license"
+            echo -e "\n8564bc71a46d42094fcebe63c703da473e3b604f" > "$ANDROID_HOME/licenses/android-sdk-arm-dbt-license"
+            yes | sdkmanager --licenses || true
+          fi
+
+      - name: Restore or Generate Debug Keystore
         run: |
           if [ -f debug.keystore.base64 ]; then
             base64 -d debug.keystore.base64 > debug.keystore
+          elif [ ! -f debug.keystore ]; then
+            keytool -genkey -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Create .env from .env.example
+      - name: Prepare Environment File
         run: |
           if [ ! -f .env ] && [ -f .env.example ]; then
             cp .env.example .env
@@ -44,19 +59,25 @@ jobs:
           fi
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug --no-daemon --stacktrace
+        run: ./gradlew assembleDebug --no-daemon --no-configuration-cache --stacktrace
 
-      - name: Upload APK Artifact
+      - name: Verify APK Generated
+        run: |
+          ls -lh app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload APK to Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: app-debug
           path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
 
-      - name: Create or Update GitHub Release
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
+          target_commitish: ${{ github.sha }}
           name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'Latest Release' }}
           draft: false
           prerelease: false
