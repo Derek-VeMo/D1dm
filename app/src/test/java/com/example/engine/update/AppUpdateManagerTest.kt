@@ -75,6 +75,30 @@ class AppUpdateManagerTest {
     }
 
     @Test
+    fun parseGitHubReleasesList_findsFirstValidRelease() {
+        val raw = """
+            [
+              {
+                "tag_name": "v1.0.15",
+                "target_commitish": "11223344",
+                "body": "Release 15",
+                "assets": [
+                  {
+                    "name": "app-debug.apk",
+                    "browser_download_url": "https://example.com/v15/app-debug.apk"
+                  }
+                ]
+              }
+            ]
+        """.trimIndent()
+
+        val parsed = AppUpdateManager.parseGitHubReleasesList(raw)
+        assertNotNull(parsed)
+        assertEquals("https://example.com/v15/app-debug.apk", parsed?.apkUrl)
+        assertEquals("1122334", parsed?.shortSha)
+    }
+
+    @Test
     fun isUpdateNewer_detectsHigherVersionCode() {
         val remote = AppUpdateInfo(
             versionCode = 5,

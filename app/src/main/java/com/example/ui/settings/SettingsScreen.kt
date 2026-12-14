@@ -30,11 +30,16 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -179,6 +184,65 @@ fun SettingsScreen(
                             modifier = Modifier.testTag("settings_check_updates_button")
                         ) {
                             Text("Buscar actualizaciones")
+                        }
+                    }
+                }
+
+                HorizontalDivider()
+
+                var showTokenConfig by remember { mutableStateOf(settings.githubToken.isNotBlank()) }
+                var tokenInput by remember(settings.githubToken) { mutableStateOf(settings.githubToken) }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Repositorio: ${BuildConfig.GITHUB_OWNER}/${BuildConfig.GITHUB_REPO}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "Si es Público no requiere token. Si es Privado configura un token.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                        )
+                    }
+                    TextButton(onClick = { showTokenConfig = !showTokenConfig }) {
+                        Text(if (showTokenConfig) "Ocultar" else "Token")
+                    }
+                }
+
+                if (showTokenConfig) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = tokenInput,
+                            onValueChange = { tokenInput = it },
+                            placeholder = { Text("ghp_xxxxxxxxxxxx...") },
+                            label = { Text("GitHub Token (Repositorios Privados)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    viewModel.setGithubToken(tokenInput)
+                                    viewModel.checkForUpdatesManual()
+                                },
+                                enabled = tokenInput != settings.githubToken
+                            ) {
+                                Text("Guardar y comprobar")
+                            }
+                            if (settings.githubToken.isNotBlank()) {
+                                OutlinedButton(onClick = {
+                                    tokenInput = ""
+                                    viewModel.setGithubToken("")
+                                }) {
+                                    Text("Quitar token")
+                                }
+                            }
                         }
                     }
                 }

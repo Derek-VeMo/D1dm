@@ -76,13 +76,15 @@ jobs:
               msg = subprocess.check_output(["git", "log", "-1", "--pretty=%s"], text=True).strip()
           except Exception:
               msg = ""
+          tag_name = f"v1.0.{run_num}"
           data = {
               "versionCode": run_num + 1,
               "versionName": f"1.0.{run_num}",
               "commitSha": sha,
               "shortSha": short_sha,
               "commitMessage": msg,
-              "apkUrl": "https://github.com/Derek-VeMo/D1dm/releases/latest/download/app-debug.apk"
+              "apkUrl": f"https://github.com/Derek-VeMo/D1dm/releases/download/{tag_name}/app-debug.apk",
+              "fallbackApkUrl": "https://github.com/Derek-VeMo/D1dm/releases/latest/download/app-debug.apk"
           }
           with open("version.json", "w", encoding="utf-8") as f:
               json.dump(data, f, ensure_ascii=False, indent=2)
@@ -102,9 +104,14 @@ jobs:
         uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v1.0.{0}', github.run_number) }}
           target_commitish: ${{ github.sha }}
-          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'Latest Release' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('D1dm v1.0.{0} (Build #{0})', github.run_number) }}
+          body: |
+            ## Actualización automática de D1dm
+            - **Compilación:** #${{ github.run_number }}
+            - **Commit:** ${{ github.sha }}
+            - **Mensaje:** ${{ github.event.head_commit.message }}
           draft: false
           prerelease: false
           make_latest: true

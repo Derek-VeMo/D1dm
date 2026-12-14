@@ -95,6 +95,10 @@ class SettingsViewModel(
         viewModelScope.launch { settingsRepository.setThemeMode(mode) }
     }
 
+    fun setGithubToken(token: String) {
+        viewModelScope.launch { settingsRepository.setGithubToken(token) }
+    }
+
     companion object {
         fun factory(
             settingsRepository: SettingsRepository,

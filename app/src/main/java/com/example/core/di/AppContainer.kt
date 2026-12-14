@@ -76,6 +76,7 @@ class AppContainer(context: Context) {
     val appUpdateManager: AppUpdateManager = AppUpdateManager(
         context = appContext,
         okHttpClient = okHttpClient,
-        storageCleanupManager = storageCleanupManager
+        storageCleanupManager = storageCleanupManager,
+        settingsRepository = settingsRepository
     )
 }

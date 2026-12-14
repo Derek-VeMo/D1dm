@@ -62,7 +62,8 @@ data class AppSettings(
     val wifiOnlyDefault: Boolean = false,
     val adBlockEnabled: Boolean = true,
     val blockPopups: Boolean = true,
-    val themeMode: ThemeMode = ThemeMode.SYSTEM
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val githubToken: String = ""
 )
 
 data class BrowserTab(

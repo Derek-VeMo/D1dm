@@ -8,6 +8,7 @@ import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.example.BuildConfig
 import com.example.core.storage.StorageCleanupManager
+import com.example.data.repository.SettingsRepository
 import com.example.domain.model.AppUpdateInfo
 import com.example.domain.model.AppUpdateState
 import kotlinx.coroutines.CoroutineScope
@@ -20,6 +21,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.CacheControl
@@ -38,7 +40,8 @@ import java.io.FileOutputStream
 class AppUpdateManager(
     private val context: Context,
     private val okHttpClient: OkHttpClient,
-    private val storageCleanupManager: StorageCleanupManager? = null
+    private val storageCleanupManager: StorageCleanupManager? = null,
+    private val settingsRepository: SettingsRepository? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -81,10 +84,13 @@ class AppUpdateManager(
             }
             val result = runCatching { fetchLatestUpdateInfo() }
             result.fold(
-                onSuccess = { remote ->
+                onSuccess = { (remote, diagnostic) ->
                     if (remote == null) {
                         _state.value = if (manual) {
-                            AppUpdateState.Error("No se encontró ninguna versión publicada en GitHub.")
+                            AppUpdateState.Error(
+                                diagnostic
+                                    ?: "No se encontró ninguna versión publicada en GitHub para ${BuildConfig.GITHUB_OWNER}/${BuildConfig.GITHUB_REPO}."
+                            )
                         } else {
                             AppUpdateState.Idle
                         }
@@ -224,44 +230,92 @@ class AppUpdateManager(
         }
     }
 
-    private fun fetchLatestUpdateInfo(): AppUpdateInfo? {
+    private suspend fun fetchLatestUpdateInfo(): Pair<AppUpdateInfo?, String?> {
+        val token = settingsRepository?.settings?.firstOrNull()?.githubToken?.trim().orEmpty()
+        var lastHttpCode: Int? = null
+
+        // 1. Try direct version.json from latest release download
         val versionJsonUrl =
             "https://github.com/${BuildConfig.GITHUB_OWNER}/${BuildConfig.GITHUB_REPO}/releases/latest/download/version.json"
 
-        val versionRequest = Request.Builder()
+        val versionReqBuilder = Request.Builder()
             .url(versionJsonUrl)
             .cacheControl(CacheControl.FORCE_NETWORK)
             .header("User-Agent", "D1dm-Updater/${BuildConfig.VERSION_NAME}")
-            .build()
+        if (token.isNotBlank()) {
+            versionReqBuilder.header("Authorization", "Bearer $token")
+        }
 
-        okHttpClient.newCall(versionRequest).execute().use { response ->
-            if (response.isSuccessful) {
-                val bodyStr = response.body?.string().orEmpty()
-                if (bodyStr.isNotBlank()) {
-                    return parseVersionJson(bodyStr)
+        runCatching {
+            okHttpClient.newCall(versionReqBuilder.build()).execute().use { response ->
+                lastHttpCode = response.code
+                if (response.isSuccessful) {
+                    val bodyStr = response.body?.string().orEmpty()
+                    if (bodyStr.isNotBlank()) {
+                        parseVersionJson(bodyStr)?.let { return Pair(it, null) }
+                    }
                 }
             }
         }
 
-        // Fallback to GitHub Releases API if version.json is not attached yet
+        // 2. Try GitHub Releases API: /releases/latest
         val apiUrl =
             "https://api.github.com/repos/${BuildConfig.GITHUB_OWNER}/${BuildConfig.GITHUB_REPO}/releases/latest"
-        val apiRequest = Request.Builder()
+        val apiReqBuilder = Request.Builder()
             .url(apiUrl)
             .cacheControl(CacheControl.FORCE_NETWORK)
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "D1dm-Updater/${BuildConfig.VERSION_NAME}")
-            .build()
-
-        okHttpClient.newCall(apiRequest).execute().use { response ->
-            if (!response.isSuccessful) return null
-            val bodyStr = response.body?.string().orEmpty()
-            if (bodyStr.isBlank()) return null
-            return parseGitHubReleaseApi(bodyStr)
+        if (token.isNotBlank()) {
+            apiReqBuilder.header("Authorization", "Bearer $token")
         }
+
+        runCatching {
+            okHttpClient.newCall(apiReqBuilder.build()).execute().use { response ->
+                lastHttpCode = response.code
+                if (response.isSuccessful) {
+                    val bodyStr = response.body?.string().orEmpty()
+                    if (bodyStr.isNotBlank()) {
+                        parseGitHubReleaseApi(bodyStr)?.let { return Pair(it, null) }
+                    }
+                }
+            }
+        }
+
+        // 3. Fallback: try list of all releases: /releases
+        val listUrl =
+            "https://api.github.com/repos/${BuildConfig.GITHUB_OWNER}/${BuildConfig.GITHUB_REPO}/releases?per_page=5"
+        val listReqBuilder = Request.Builder()
+            .url(listUrl)
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "D1dm-Updater/${BuildConfig.VERSION_NAME}")
+        if (token.isNotBlank()) {
+            listReqBuilder.header("Authorization", "Bearer $token")
+        }
+
+        runCatching {
+            okHttpClient.newCall(listReqBuilder.build()).execute().use { response ->
+                lastHttpCode = response.code
+                if (response.isSuccessful) {
+                    val bodyStr = response.body?.string().orEmpty()
+                    if (bodyStr.isNotBlank()) {
+                        parseGitHubReleasesList(bodyStr)?.let { return Pair(it, null) }
+                    }
+                }
+            }
+        }
+
+        val diagnostic = when (lastHttpCode) {
+            404 -> "No se encontró ningún release en GitHub (Error 404). Si el repositorio '${BuildConfig.GITHUB_OWNER}/${BuildConfig.GITHUB_REPO}' es privado en GitHub, hazlo Público en GitHub (Settings > Danger Zone > Change visibility) para actualizar sin claves, o ingresa un Personal Access Token abajo."
+            403 -> "Acceso denegado o límite de GitHub alcanzado (Error 403). Si el repositorio es privado, configura un Token de GitHub en Ajustes."
+            else -> "No se encontró ninguna versión publicada en GitHub para ${BuildConfig.GITHUB_OWNER}/${BuildConfig.GITHUB_REPO}."
+        }
+        return Pair(null, diagnostic)
     }
 
-    private fun downloadApkFile(info: AppUpdateInfo): File {
+    private suspend fun downloadApkFile(info: AppUpdateInfo): File {
+        val token = settingsRepository?.settings?.firstOrNull()?.githubToken?.trim().orEmpty()
         updatesDir.mkdirs()
         // Remove any previous or duplicate update APKs/temp packages before downloading
         updatesDir.listFiles()?.forEach { it.deleteRecursively() }
@@ -269,13 +323,16 @@ class AppUpdateManager(
         val tmpFile = File(updatesDir, "d1dm-update.apk.tmp")
         val targetFile = File(updatesDir, "d1dm-update.apk")
 
-        val request = Request.Builder()
+        val reqBuilder = Request.Builder()
             .url(info.apkUrl)
             .cacheControl(CacheControl.FORCE_NETWORK)
             .header("User-Agent", "D1dm-Updater/${BuildConfig.VERSION_NAME}")
-            .build()
+        if (token.isNotBlank()) {
+            reqBuilder.header("Authorization", "Bearer $token")
+            reqBuilder.header("Accept", "application/octet-stream")
+        }
 
-        okHttpClient.newCall(request).execute().use { response ->
+        okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
             if (!response.isSuccessful) {
                 throw IllegalStateException("Error HTTP ${response.code} al descargar el APK.")
             }
@@ -362,6 +419,7 @@ class AppUpdateManager(
                     val name = asset["name"]?.jsonPrimitive?.contentOrNull ?: ""
                     if (name.endsWith(".apk", ignoreCase = true)) {
                         apkUrl = asset["browser_download_url"]?.jsonPrimitive?.contentOrNull
+                            ?: asset["url"]?.jsonPrimitive?.contentOrNull
                         break
                     }
                 }
@@ -377,6 +435,17 @@ class AppUpdateManager(
                     commitMessage = body,
                     apkUrl = apkUrl
                 )
+            }.getOrNull()
+        }
+
+        internal fun parseGitHubReleasesList(rawJson: String): AppUpdateInfo? {
+            return runCatching {
+                val arr = Json.parseToJsonElement(rawJson).jsonArray
+                for (elem in arr) {
+                    val info = parseGitHubReleaseApi(elem.toString())
+                    if (info != null) return info
+                }
+                null
             }.getOrNull()
         }
 
@@ -396,11 +465,15 @@ class AppUpdateManager(
             currentBuildSha: String = BuildConfig.BUILD_SHA
         ): Boolean {
             if (remote.versionCode > currentVersionCode) return true
-            if (remote.versionCode == currentVersionCode &&
-                remote.shortSha.isNotBlank() &&
-                !currentBuildSha.equals("local", ignoreCase = true) &&
-                !remote.shortSha.equals(currentBuildSha, ignoreCase = true)
-            ) {
+            if (remote.versionCode == currentVersionCode) {
+                if (currentBuildSha.equals("local", ignoreCase = true) && remote.shortSha.isNotBlank()) {
+                    return true
+                }
+                if (remote.shortSha.isNotBlank() && !remote.shortSha.equals(currentBuildSha, ignoreCase = true)) {
+                    return true
+                }
+            }
+            if (currentBuildSha.equals("local", ignoreCase = true) && remote.shortSha.isNotBlank()) {
                 return true
             }
             return false

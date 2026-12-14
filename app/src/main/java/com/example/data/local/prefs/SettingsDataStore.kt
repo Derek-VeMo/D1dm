@@ -29,6 +29,7 @@ class SettingsDataStore(private val context: Context) {
         val ADBLOCK_ENABLED = booleanPreferencesKey("adblock_enabled")
         val BLOCK_POPUPS = booleanPreferencesKey("block_popups")
         val THEME_MODE = stringPreferencesKey("theme_mode")
+        val GITHUB_TOKEN = stringPreferencesKey("github_token")
     }
 
     val settings: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -40,7 +41,8 @@ class SettingsDataStore(private val context: Context) {
             wifiOnlyDefault = prefs[Keys.WIFI_ONLY_DEFAULT] ?: false,
             adBlockEnabled = prefs[Keys.ADBLOCK_ENABLED] ?: true,
             blockPopups = prefs[Keys.BLOCK_POPUPS] ?: true,
-            themeMode = ThemeMode.fromId(prefs[Keys.THEME_MODE])
+            themeMode = ThemeMode.fromId(prefs[Keys.THEME_MODE]),
+            githubToken = prefs[Keys.GITHUB_TOKEN].orEmpty()
         )
     }
 
@@ -74,5 +76,9 @@ class SettingsDataStore(private val context: Context) {
 
     suspend fun setThemeMode(mode: ThemeMode) {
         context.settingsDataStore.edit { it[Keys.THEME_MODE] = mode.id }
+    }
+
+    suspend fun setGithubToken(token: String) {
+        context.settingsDataStore.edit { it[Keys.GITHUB_TOKEN] = token.trim() }
     }
 }

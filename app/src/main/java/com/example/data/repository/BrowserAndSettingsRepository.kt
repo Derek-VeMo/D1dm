@@ -25,6 +25,7 @@ class SettingsRepository(private val dataStore: SettingsDataStore) {
     suspend fun setAdBlockEnabled(enabled: Boolean) = dataStore.setAdBlockEnabled(enabled)
     suspend fun setBlockPopups(enabled: Boolean) = dataStore.setBlockPopups(enabled)
     suspend fun setThemeMode(mode: ThemeMode) = dataStore.setThemeMode(mode)
+    suspend fun setGithubToken(token: String) = dataStore.setGithubToken(token)
 }
 
 class BrowserRepository(private val dao: BrowserDao) {
