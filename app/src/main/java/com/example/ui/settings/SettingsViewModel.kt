@@ -12,6 +12,10 @@ import com.example.domain.model.AppUpdateState
 import com.example.domain.model.SearchEngineOption
 import com.example.domain.model.ThemeMode
 import com.example.engine.browser.AdBlocker
+import com.example.engine.browser.EngineRuleStats
+import com.example.engine.browser.FilterListId
+import com.example.engine.browser.FilterListManager
+import com.example.engine.browser.FilterListState
 import com.example.engine.update.AppUpdateManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -24,7 +28,8 @@ class SettingsViewModel(
     private val settingsRepository: SettingsRepository,
     private val appUpdateManager: AppUpdateManager? = null,
     private val storageCleanupManager: StorageCleanupManager? = null,
-    private val adBlocker: AdBlocker? = null
+    private val adBlocker: AdBlocker? = null,
+    private val filterListManager: FilterListManager? = null
 ) : ViewModel() {
 
     val settings: StateFlow<AppSettings> = settingsRepository.settings.stateIn(
@@ -35,6 +40,15 @@ class SettingsViewModel(
 
     val updateState: StateFlow<AppUpdateState>? = appUpdateManager?.state
     val cleanupReport: StateFlow<StorageCleanupReport?>? = storageCleanupManager?.lastReport
+
+    val filterListsState: StateFlow<List<FilterListState>> =
+        filterListManager?.listsState ?: MutableStateFlow(emptyList<FilterListState>()).asStateFlow()
+
+    val isUpdatingFilterLists: StateFlow<Boolean> =
+        filterListManager?.isUpdating ?: MutableStateFlow(false).asStateFlow()
+
+    val engineRuleStats: StateFlow<EngineRuleStats> =
+        adBlocker?.engineRuleStats ?: MutableStateFlow(EngineRuleStats()).asStateFlow()
 
     private val _isCleaningStorage = MutableStateFlow(false)
     val isCleaningStorage: StateFlow<Boolean> = _isCleaningStorage.asStateFlow()
@@ -108,12 +122,27 @@ class SettingsViewModel(
         }
     }
 
+    fun toggleFilterList(id: FilterListId, enabled: Boolean) {
+        val manager = filterListManager ?: return
+        viewModelScope.launch {
+            manager.toggleList(id, enabled)
+        }
+    }
+
+    fun updateFilterListsNow() {
+        val manager = filterListManager ?: return
+        viewModelScope.launch {
+            manager.updateAllEnabledLists()
+        }
+    }
+
     companion object {
         fun factory(
             settingsRepository: SettingsRepository,
             appUpdateManager: AppUpdateManager? = null,
             storageCleanupManager: StorageCleanupManager? = null,
-            adBlocker: AdBlocker? = null
+            adBlocker: AdBlocker? = null,
+            filterListManager: FilterListManager? = null
         ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
@@ -122,7 +151,8 @@ class SettingsViewModel(
                         settingsRepository = settingsRepository,
                         appUpdateManager = appUpdateManager,
                         storageCleanupManager = storageCleanupManager,
-                        adBlocker = adBlocker
+                        adBlocker = adBlocker,
+                        filterListManager = filterListManager
                     ) as T
                 }
             }

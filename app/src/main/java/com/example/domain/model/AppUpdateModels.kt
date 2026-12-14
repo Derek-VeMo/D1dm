@@ -45,7 +45,9 @@ sealed interface AppUpdateState {
         val info: AppUpdateInfo,
         val apkFilePath: String,
         val needsInstallPermission: Boolean,
-        val showDialog: Boolean = true
+        val showDialog: Boolean = true,
+        val signatureConflict: Boolean = false,
+        val savedToDownloadsLabel: String? = null
     ) : AppUpdateState
 
     data class Error(

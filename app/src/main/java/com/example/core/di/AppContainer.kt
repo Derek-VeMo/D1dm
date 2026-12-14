@@ -11,6 +11,7 @@ import com.example.data.repository.DownloadRepository
 import com.example.data.repository.PasswordRepository
 import com.example.data.repository.SettingsRepository
 import com.example.engine.browser.AdBlocker
+import com.example.engine.browser.FilterListManager
 import com.example.engine.browser.MediaSniffer
 import com.example.engine.download.QueueCoordinator
 import com.example.engine.download.SegmentedDownloader
@@ -28,6 +29,11 @@ class AppContainer(context: Context) {
     val storageManager: ScopedStorageManager = ScopedStorageManager(appContext)
 
     val adBlocker: AdBlocker = AdBlocker()
+    val filterListManager: FilterListManager = FilterListManager(
+        context = appContext,
+        okHttpClient = okHttpClient,
+        adBlocker = adBlocker
+    )
     val mediaSniffer: MediaSniffer = MediaSniffer(adBlocker)
     val youTubeExtractor: YouTubeExtractor = YouTubeExtractor(okHttpClient)
 

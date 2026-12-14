@@ -134,5 +134,28 @@ class AppUpdateManagerTest {
             apkUrl = "https://example.com/app-debug.apk"
         )
         assertFalse(AppUpdateManager.isUpdateNewer(remote, currentVersionCode = 5, currentBuildSha = "def5678"))
+        assertFalse(AppUpdateManager.isUpdateNewer(remote, currentVersionCode = 5, currentBuildSha = "local"))
+    }
+
+    @Test
+    fun hasMatchingSigningCertificate_detectsMatchesAndMismatches() {
+        assertTrue(
+            AppUpdateManager.hasMatchingSigningCertificate(
+                installedSha256Set = setOf("596bcbf8d38a"),
+                archiveSha256Set = setOf("596bcbf8d38a")
+            )
+        )
+        assertFalse(
+            AppUpdateManager.hasMatchingSigningCertificate(
+                installedSha256Set = setOf("596bcbf8d38a"),
+                archiveSha256Set = setOf("328ad10d5953")
+            )
+        )
+        assertTrue(
+            AppUpdateManager.hasMatchingSigningCertificate(
+                installedSha256Set = emptySet(),
+                archiveSha256Set = setOf("328ad10d5953")
+            )
+        )
     }
 }

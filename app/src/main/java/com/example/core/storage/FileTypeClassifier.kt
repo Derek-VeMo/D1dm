@@ -28,10 +28,12 @@ object FileTypeClassifier {
         val mime = mimeType?.lowercase(Locale.ROOT).orEmpty()
         return when {
             cleanUrl.endsWith(".m3u8") ||
+                cleanUrl.contains(".m3u8/") ||
                 mime.contains("mpegurl") ||
                 mime.contains("vnd.apple.mpegurl") -> StreamFormat.HLS
 
             cleanUrl.endsWith(".mpd") ||
+                cleanUrl.contains(".mpd/") ||
                 mime.contains("dash+xml") -> StreamFormat.DASH
 
             else -> StreamFormat.DIRECT

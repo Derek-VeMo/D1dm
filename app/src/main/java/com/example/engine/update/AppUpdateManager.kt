@@ -1,11 +1,18 @@
 package com.example.engine.update
 
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import androidx.core.content.pm.PackageInfoCompat
+import java.security.MessageDigest
 import com.example.BuildConfig
 import com.example.core.storage.StorageCleanupManager
 import com.example.data.repository.SettingsRepository
@@ -163,13 +170,26 @@ class AppUpdateManager(
             val result = runCatching { downloadApkFile(info) }
             result.fold(
                 onSuccess = { apkFile ->
+                    val compatibility = verifyDownloadedApkCompatibility(apkFile)
+                    if (compatibility.fatalError != null) {
+                        apkFile.delete()
+                        _state.value = AppUpdateState.Error(
+                            message = compatibility.fatalError,
+                            info = info
+                        )
+                        return@fold
+                    }
+
                     val canInstall = canRequestPackageInstalls()
+                    val hasSigConflict = compatibility.signatureMismatch
                     _state.value = AppUpdateState.ReadyToInstall(
                         info = info,
                         apkFilePath = apkFile.absolutePath,
-                        needsInstallPermission = !canInstall
+                        needsInstallPermission = !canInstall,
+                        showDialog = true,
+                        signatureConflict = hasSigConflict
                     )
-                    if (canInstall) {
+                    if (canInstall && !hasSigConflict) {
                         _installEvents.tryEmit(apkFile.absolutePath)
                     }
                 },
@@ -188,7 +208,9 @@ class AppUpdateManager(
         if (current is AppUpdateState.ReadyToInstall && current.needsInstallPermission) {
             if (canRequestPackageInstalls()) {
                 _state.value = current.copy(needsInstallPermission = false)
-                _installEvents.tryEmit(current.apkFilePath)
+                if (!current.signatureConflict) {
+                    _installEvents.tryEmit(current.apkFilePath)
+                }
             }
         }
     }
@@ -228,6 +250,154 @@ class AppUpdateManager(
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         }
+    }
+
+    fun buildAppDetailsSettingsIntent(): Intent {
+        return Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", context.packageName, null)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+
+    fun exportUpdateApkToDownloads() {
+        val current = _state.value as? AppUpdateState.ReadyToInstall ?: return
+        val sourceFile = File(current.apkFilePath)
+        if (!sourceFile.exists()) return
+
+        scope.launch {
+            val safeVer = current.info.versionName.removePrefix("v").replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            val fileName = "D1dm-v$safeVer.apk"
+            val savedLabel = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val resolver = context.contentResolver
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                        put(MediaStore.Downloads.MIME_TYPE, "application/vnd.android.package-archive")
+                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/D1dm")
+                        put(MediaStore.Downloads.SIZE, sourceFile.length())
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: throw IllegalStateException("No se pudo crear el archivo en Descargas.")
+                    resolver.openOutputStream(uri)?.use { out ->
+                        FileInputStream(sourceFile).use { input -> input.copyTo(out, 64 * 1024) }
+                    } ?: throw IllegalStateException("No se pudo escribir el APK en Descargas.")
+                    val finishValues = ContentValues().apply {
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    }
+                    resolver.update(uri, finishValues, null, null)
+                    "Descargas/D1dm/$fileName"
+                } else {
+                    val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: updatesDir
+                    dir.mkdirs()
+                    val dest = File(dir, fileName)
+                    sourceFile.copyTo(dest, overwrite = true)
+                    dest.absolutePath
+                }
+            }.getOrNull()
+
+            if (!savedLabel.isNullOrBlank()) {
+                val latest = _state.value
+                if (latest is AppUpdateState.ReadyToInstall) {
+                    _state.value = latest.copy(savedToDownloadsLabel = savedLabel)
+                }
+            }
+        }
+    }
+
+    private data class ApkCompatibilityCheck(
+        val signatureMismatch: Boolean = false,
+        val fatalError: String? = null
+    )
+
+    private fun verifyDownloadedApkCompatibility(apkFile: File): ApkCompatibilityCheck {
+        return runCatching {
+            val pm = context.packageManager ?: return ApkCompatibilityCheck()
+            val archiveInfo = getPackageArchiveInfoCompat(pm, apkFile.absolutePath)
+                ?: return ApkCompatibilityCheck()
+
+            if (archiveInfo.packageName != context.packageName) {
+                return ApkCompatibilityCheck(
+                    fatalError = "El APK descargado (${archiveInfo.packageName}) no coincide con el identificador de D1dm (${context.packageName})."
+                )
+            }
+
+            val installedInfo = getInstalledPackageInfoCompat(pm, context.packageName)
+            if (installedInfo != null) {
+                val archiveCode = PackageInfoCompat.getLongVersionCode(archiveInfo)
+                val installedCode = PackageInfoCompat.getLongVersionCode(installedInfo)
+                if (archiveCode > 0L && installedCode > 0L && archiveCode < installedCode) {
+                    return ApkCompatibilityCheck(
+                        fatalError = "No se puede instalar una compilación anterior (#$archiveCode) sobre la instalada (#$installedCode)."
+                    )
+                }
+
+                val installedCerts = extractCertSha256Set(installedInfo)
+                val archiveCerts = extractCertSha256Set(archiveInfo)
+                if (!hasMatchingSigningCertificate(installedCerts, archiveCerts)) {
+                    return ApkCompatibilityCheck(signatureMismatch = true)
+                }
+            }
+            ApkCompatibilityCheck()
+        }.getOrDefault(ApkCompatibilityCheck())
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getPackageArchiveInfoCompat(pm: PackageManager, path: String): PackageInfo? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val flags = PackageManager.GET_SIGNING_CERTIFICATES
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageArchiveInfo(path, PackageManager.PackageInfoFlags.of(flags.toLong()))
+            } else {
+                pm.getPackageArchiveInfo(path, flags)
+            }
+            if (info != null && extractCertSha256Set(info).isNotEmpty()) return info
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageArchiveInfo(path, PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNATURES.toLong()))
+        } else {
+            pm.getPackageArchiveInfo(path, PackageManager.GET_SIGNATURES)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getInstalledPackageInfoCompat(pm: PackageManager, pkg: String): PackageInfo? {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val flags = PackageManager.GET_SIGNING_CERTIFICATES
+                val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(flags.toLong()))
+                } else {
+                    pm.getPackageInfo(pkg, flags)
+                }
+                if (extractCertSha256Set(info).isNotEmpty()) return@runCatching info
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNATURES.toLong()))
+            } else {
+                pm.getPackageInfo(pkg, PackageManager.GET_SIGNATURES)
+            }
+        }.getOrNull()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractCertSha256Set(info: PackageInfo): Set<String> {
+        val result = linkedSetOf<String>()
+        val md = MessageDigest.getInstance("SHA-256")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.signingInfo?.let { sInfo ->
+                val signers = if (sInfo.hasMultipleSigners()) sInfo.apkContentsSigners else sInfo.signingCertificateHistory
+                signers?.forEach { sig ->
+                    result += md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
+                }
+            }
+        }
+        if (result.isEmpty()) {
+            info.signatures?.forEach { sig ->
+                result += md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
+            }
+        }
+        return result
     }
 
     private suspend fun fetchLatestUpdateInfo(): Pair<AppUpdateInfo?, String?> {
@@ -459,21 +629,25 @@ class AppUpdateManager(
             }
         }
 
+        internal fun hasMatchingSigningCertificate(
+            installedSha256Set: Set<String>,
+            archiveSha256Set: Set<String>
+        ): Boolean {
+            if (installedSha256Set.isEmpty() || archiveSha256Set.isEmpty()) return true
+            return installedSha256Set.any { it in archiveSha256Set }
+        }
+
         internal fun isUpdateNewer(
             remote: AppUpdateInfo,
             currentVersionCode: Int = BuildConfig.VERSION_CODE,
             currentBuildSha: String = BuildConfig.BUILD_SHA
         ): Boolean {
+            if (remote.versionCode < currentVersionCode) return false
             if (remote.versionCode > currentVersionCode) return true
-            if (remote.versionCode == currentVersionCode) {
-                if (currentBuildSha.equals("local", ignoreCase = true) && remote.shortSha.isNotBlank()) {
-                    return true
-                }
-                if (remote.shortSha.isNotBlank() && !remote.shortSha.equals(currentBuildSha, ignoreCase = true)) {
-                    return true
-                }
-            }
             if (currentBuildSha.equals("local", ignoreCase = true) && remote.shortSha.isNotBlank()) {
+                return true
+            }
+            if (remote.shortSha.isNotBlank() && !remote.shortSha.equals(currentBuildSha, ignoreCase = true)) {
                 return true
             }
             return false

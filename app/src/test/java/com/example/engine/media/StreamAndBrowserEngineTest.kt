@@ -405,6 +405,159 @@ class StreamAndBrowserEngineTest {
         assertFalse(blocker.isDomainPaused("streaming.example", tabId = "priv1", isIncognito = true))
         assertTrue(blocker.incognitoPausedByTab.value["priv1"].isNullOrEmpty())
     }
+
+    @Test
+    fun `adBlocker blocks adult popunder networks and affiliate redirects while preserving cdn video paths`() {
+        val blocker = AdBlocker()
+        assertTrue(blocker.shouldBlock("https://cdn.trafficstars.com/sdk.js", "tube.example.com"))
+        assertTrue(blocker.shouldBlock("https://ads.ero-advertising.com/banner.js", "tube.example.com"))
+        assertTrue(blocker.shouldBlock("https://go.strpst.com/cam", "tube.example.com"))
+        assertTrue(blocker.isLikelyPopunderRedirect("https://promo.partner.xyz/go/offer?clickid=abc123&zoneid=99", "tube.example.com"))
+        assertFalse(blocker.isLikelyPopunderRedirect("https://tube.example.com/go/next-video", "tube.example.com"))
+        assertFalse(blocker.shouldBlock("https://cdn.tube.example.com/track_01/video.mp4", "tube.example.com"))
+    }
+
+    @Test
+    fun `mediaSniffer detects extensionless video requests, drops ad clips, and ranks HLS and long videos above previews`() {
+        val sniffer = com.example.engine.browser.MediaSniffer(AdBlocker())
+
+        // Hover mediabook preview MP4 -> pushed to secondary isShortOrGif bucket
+        sniffer.registerJsDetectedMedia(
+            tabId = "t2",
+            url = "https://cdn.tube.example.com/thumbs/mediabook_480p.mp4",
+            mimeType = "video/mp4",
+            pageUrl = "https://tube.example.com/watch",
+            pageTitle = "Watch Video",
+            durationSec = 10.0,
+            width = 480,
+            height = 270,
+            isPlaying = false,
+            isLoopMuted = false
+        )
+
+        // VAST/preroll ad clip -> completely rejected
+        sniffer.inspectRequestUrl(
+            tabId = "t2",
+            url = "https://cdn.other.com/ads/preroll_promo.mp4",
+            pageUrl = "https://tube.example.com/watch",
+            pageTitle = "Watch Video",
+            mimeHint = "video/mp4"
+        )
+
+        // Extensionless CDN stream identified via Sec-Fetch-Dest: video -> detected!
+        sniffer.inspectRequestUrl(
+            tabId = "t2",
+            url = "https://cdn.tube.example.com/get_file/1/abcdef123456/?br=720",
+            pageUrl = "https://tube.example.com/watch",
+            pageTitle = "Watch Video",
+            mimeHint = "video/mp4"
+        )
+
+        // Adaptive HLS master playlist -> ranked #1 above direct streams & previews
+        sniffer.inspectRequestUrl(
+            tabId = "t2",
+            url = "https://edge.tube.example.com/hls/9988/master.m3u8?token=xyz",
+            pageUrl = "https://tube.example.com/watch",
+            pageTitle = "Watch Video",
+            mimeHint = "application/vnd.apple.mpegurl"
+        )
+
+        val candidates = sniffer.candidatesByTab.value["t2"].orEmpty()
+        assertEquals(3, candidates.size)
+        assertEquals(com.example.domain.model.StreamFormat.HLS, candidates[0].format)
+        assertFalse(candidates[0].isShortOrGif)
+        assertFalse(candidates[1].isShortOrGif)
+        assertTrue(candidates[2].isShortOrGif)
+    }
+
+    @Test
+    fun `abpFilterEngine compiles cosmetic selectors, exceptions, and uBO scriptlets cleanly`() {
+        val blocker = AdBlocker()
+        blocker.reloadFilterPacks(
+            packRules = listOf(
+                "||tracker.test^${'$'}third-party",
+                "example.com##.sponsor-banner",
+                "example.com#@#.sponsor-banner",
+                "example.com##.promo-slot",
+                "example.com##.bad:has-text(Sponsored)",
+                "example.com##+js(set-constant, ytInitialPlayerResponse.adPlacements, emptyArr)",
+                "example.com##+js(abort-on-property-read, adBlockDetected)",
+                "example.com##+js(json-prune, adSlots)"
+            )
+        )
+
+        val stats = blocker.engineRuleStats.value
+        assertTrue(stats.networkRules > 0)
+        assertTrue(stats.cosmeticRules >= 1)
+        assertTrue(stats.scriptletRules >= 3)
+
+        val css = blocker.getCosmeticCssForHost("sub.example.com")
+        assertTrue(css.contains(".promo-slot"))
+        assertFalse(css.contains(".sponsor-banner"))
+        assertFalse(css.contains(":has-text"))
+
+        val scriptlets = blocker.getScriptletJsForHost("example.com")
+        assertTrue(scriptlets.contains("ytInitialPlayerResponse"))
+        assertTrue(scriptlets.contains("adBlockDetected"))
+        assertTrue(scriptlets.contains("adSlots"))
+        assertTrue(AdBlocker.buildCosmeticCssInjectionJs(css).contains("__d1dm_abp_css"))
+    }
+
+    @Test
+    fun `filterListManager fetches lists, caches on disk, supports toggle off-on, and hot reloads adBlocker`() =
+        kotlinx.coroutines.runBlocking {
+            val tempDir = java.nio.file.Files.createTempDirectory("d1dm_filter_test").toFile()
+            val server = okhttp3.mockwebserver.MockWebServer()
+            server.start()
+            try {
+                server.enqueue(
+                    okhttp3.mockwebserver.MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("ETag", "\"v1\"")
+                        .setBody(
+                            """
+                            ! Title: Mock EasyList
+                            ||blocked-pack.example^
+                            portal.example##.pack-ad-box
+                            portal.example##+js(set-constant, hasAds, false)
+                            """.trimIndent()
+                        )
+                )
+                val blocker = AdBlocker()
+                val manager = com.example.engine.browser.FilterListManager(
+                    baseDir = tempDir,
+                    okHttpClient = okhttp3.OkHttpClient(),
+                    adBlocker = blocker,
+                    urlOverrides = mapOf(
+                        com.example.engine.browser.FilterListId.EASYLIST to server.url("/easylist.txt").toString()
+                    )
+                )
+
+                // Disable other default lists so only EASYLIST downloads from MockWebServer
+                manager.toggleList(com.example.engine.browser.FilterListId.EASYPRIVACY, false)
+                manager.toggleList(com.example.engine.browser.FilterListId.UBLOCK_FILTERS, false)
+                manager.toggleList(com.example.engine.browser.FilterListId.BRAVE_SHIELDS, false)
+
+                assertTrue(manager.updateList(com.example.engine.browser.FilterListId.EASYLIST))
+                assertTrue(blocker.shouldBlock("https://cdn.blocked-pack.example/ad.js", "portal.example"))
+                assertTrue(blocker.getCosmeticCssForHost("portal.example").contains(".pack-ad-box"))
+                assertTrue(blocker.getScriptletJsForHost("portal.example").contains("hasAds"))
+
+                // Toggle off -> hot reloads immediately without network call
+                manager.toggleList(com.example.engine.browser.FilterListId.EASYLIST, false)
+                assertFalse(blocker.shouldBlock("https://cdn.blocked-pack.example/ad.js", "portal.example"))
+                assertFalse(blocker.getCosmeticCssForHost("portal.example").contains(".pack-ad-box"))
+
+                // Toggle back on -> reloads cached disk file without hitting MockWebServer again
+                manager.toggleList(com.example.engine.browser.FilterListId.EASYLIST, true)
+                assertTrue(blocker.shouldBlock("https://cdn.blocked-pack.example/ad.js", "portal.example"))
+                assertEquals(1, server.requestCount)
+            } finally {
+                server.shutdown()
+                tempDir.deleteRecursively()
+            }
+        }
 }
+
 
 

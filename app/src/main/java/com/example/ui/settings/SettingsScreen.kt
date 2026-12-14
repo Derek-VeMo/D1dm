@@ -46,12 +46,16 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Surface
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.domain.model.AppUpdateState
 import com.example.domain.model.SearchEngineOption
 import com.example.domain.model.ThemeMode
 import com.example.ui.components.Formatters
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -75,6 +79,9 @@ fun SettingsScreen(
         null
     }
     val isCleaningStorage by viewModel.isCleaningStorage.collectAsStateWithLifecycle()
+    val filterListsState by viewModel.filterListsState.collectAsStateWithLifecycle()
+    val isUpdatingFilterLists by viewModel.isUpdatingFilterLists.collectAsStateWithLifecycle()
+    val engineRuleStats by viewModel.engineRuleStats.collectAsStateWithLifecycle()
     val speedOptions = listOf(0, 256, 512, 1024, 2048, 5120)
 
     LazyColumn(
@@ -138,15 +145,29 @@ fun SettingsScreen(
 
                     is AppUpdateState.ReadyToInstall -> {
                         Text(
-                            text = "Paquete ${updateState.info.displayVersion} descargado y listo.",
+                            text = if (updateState.signatureConflict) {
+                                "Paquete ${updateState.info.displayVersion} descargado con firma distinta a la instalada."
+                            } else {
+                                "Paquete ${updateState.info.displayVersion} descargado y listo."
+                            },
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.secondary
+                            color = if (updateState.signatureConflict) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.secondary
+                            }
                         )
                         Button(
                             onClick = viewModel::showUpdateDialog,
                             modifier = Modifier.testTag("settings_install_ready_button")
                         ) {
-                            Text(if (updateState.needsInstallPermission) "Permitir e instalar" else "Instalar ahora")
+                            Text(
+                                when {
+                                    updateState.signatureConflict -> "Resolver conflicto e instalar"
+                                    updateState.needsInstallPermission -> "Permitir e instalar"
+                                    else -> "Instalar ahora"
+                                }
+                            )
                         }
                     }
 
@@ -427,6 +448,132 @@ fun SettingsScreen(
                                 color = MaterialTheme.colorScheme.secondary
                             )
                         }
+                    }
+                }
+
+                HorizontalDivider()
+
+                var showFilterLists by remember { mutableStateOf(false) }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Listas de filtros y licencias", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = "Motor activo: ${engineRuleStats.networkRules} red • ${engineRuleStats.cosmeticRules} cosméticas • ${engineRuleStats.scriptletRules} scriptlets",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    TextButton(
+                        onClick = { showFilterLists = !showFilterLists },
+                        modifier = Modifier.testTag("settings_toggle_filter_lists_button")
+                    ) {
+                        Text(if (showFilterLists) "Ocultar" else "Gestionar")
+                    }
+                }
+
+                if (showFilterLists) {
+                    val dateFmt = remember { SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()) }
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        filterListsState.forEach { listState ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = listState.id.title,
+                                            style = MaterialTheme.typography.bodyMedium
+                                        )
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.surfaceVariant,
+                                            shape = MaterialTheme.shapes.extraSmall
+                                        ) {
+                                            Text(
+                                                text = listState.id.licenseName,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = listState.id.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    val metaLine = buildString {
+                                        if (listState.ruleCount > 0) {
+                                            append("${listState.ruleCount} reglas")
+                                        } else {
+                                            append("Sin caché descargada")
+                                        }
+                                        if (listState.lastUpdatedMs > 0L) {
+                                            append(" • Act. ${dateFmt.format(Date(listState.lastUpdatedMs))}")
+                                        }
+                                    }
+                                    Text(
+                                        text = metaLine,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    listState.lastError?.let { err ->
+                                        Text(
+                                            text = "Error: $err",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                }
+                                if (listState.isUpdating) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                } else {
+                                    Switch(
+                                        checked = listState.enabled,
+                                        onCheckedChange = { enabled ->
+                                            viewModel.toggleFilterList(listState.id, enabled)
+                                        },
+                                        modifier = Modifier.testTag("settings_filter_list_switch_${listState.id.id}")
+                                    )
+                                }
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = viewModel::updateFilterListsNow,
+                            enabled = !isUpdatingFilterLists,
+                            modifier = Modifier.testTag("settings_update_filter_lists_button")
+                        ) {
+                            if (isUpdatingFilterLists) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Actualizando listas...")
+                            } else {
+                                Text("Actualizar listas ahora")
+                            }
+                        }
+
+                        Text(
+                            text = "Atribución: Listas EasyList/EasyPrivacy/uBO bajo GPL-3.0 / CC BY-SA 3.0; listas de compatibilidad Brave bajo MPL-2.0.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }

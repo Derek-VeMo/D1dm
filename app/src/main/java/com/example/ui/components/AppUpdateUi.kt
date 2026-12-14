@@ -52,8 +52,17 @@ fun AppUpdateBanner(
             "Descargando ${updateState.info.displayVersion}... $pct%" to "Ver"
         }
         is AppUpdateState.ReadyToInstall -> {
-            val label = if (updateState.needsInstallPermission) "Permitir" else "Instalar"
-            "Actualización lista (${updateState.info.displayVersion})" to label
+            val label = when {
+                updateState.signatureConflict -> "Resolver"
+                updateState.needsInstallPermission -> "Permitir"
+                else -> "Instalar"
+            }
+            val text = if (updateState.signatureConflict) {
+                "Conflicto de firma (${updateState.info.displayVersion})"
+            } else {
+                "Actualización lista (${updateState.info.displayVersion})"
+            }
+            text to label
         }
         else -> null
     }
@@ -111,6 +120,8 @@ fun AppUpdateDialog(
     onStartDownload: (AppUpdateInfo) -> Unit,
     onInstallNow: (String) -> Unit,
     onOpenPermissionSettings: () -> Unit,
+    onExportApkToDownloads: () -> Unit = {},
+    onOpenAppInfoSettings: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     when (updateState) {
@@ -261,59 +272,115 @@ fun AppUpdateDialog(
                 onDismissRequest = onDismiss,
                 icon = {
                     Icon(
-                        imageVector = if (updateState.needsInstallPermission) {
+                        imageVector = if (updateState.signatureConflict || updateState.needsInstallPermission) {
                             Icons.Default.Security
                         } else {
                             Icons.Default.InstallMobile
                         },
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.secondary,
+                        tint = if (updateState.signatureConflict) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.secondary
+                        },
                         modifier = Modifier.size(32.dp)
                     )
                 },
                 title = {
                     Text(
-                        text = if (updateState.needsInstallPermission) {
-                            "Permiso de instalación"
-                        } else {
-                            "Actualización lista"
+                        text = when {
+                            updateState.signatureConflict -> "Actualización con firma distinta"
+                            updateState.needsInstallPermission -> "Permiso de instalación"
+                            else -> "Actualización lista"
                         },
                         style = MaterialTheme.typography.titleLarge
                     )
                 },
                 text = {
-                    Text(
-                        text = if (updateState.needsInstallPermission) {
-                            "Activa \"Permitir desde esta fuente\" para que D1dm pueda instalar ${updateState.info.displayVersion} automáticamente."
-                        } else {
-                            "El paquete ${updateState.info.displayVersion} está descargado y listo para instalarse."
-                        },
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                },
-                confirmButton = {
-                    Button(
-                        onClick = {
-                            if (updateState.needsInstallPermission) {
-                                onOpenPermissionSettings()
-                            } else {
-                                onInstallNow(updateState.apkFilePath)
+                    if (updateState.signatureConflict) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                text = "La versión instalada en tu teléfono tiene una firma diferente a la nueva compilación ${updateState.info.displayVersion}, por eso Android bloquea instalar encima.\n\n1. Guarda este APK en Descargas.\n2. Desinstala la versión anterior de D1dm.\n3. Abre el APK guardado para instalarlo; desde ahora todas las futuras compilaciones compartirán la misma firma.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            updateState.savedToDownloadsLabel?.let { savedPath ->
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "APK guardado en: $savedPath",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.padding(10.dp)
+                                    )
+                                }
                             }
-                        },
-                        modifier = Modifier.testTag("install_update_button")
-                    ) {
+                        }
+                    } else {
                         Text(
-                            if (updateState.needsInstallPermission) {
-                                "Permitir e instalar"
+                            text = if (updateState.needsInstallPermission) {
+                                "Activa \"Permitir desde esta fuente\" para que D1dm pueda instalar ${updateState.info.displayVersion} automáticamente."
                             } else {
-                                "Instalar ahora"
-                            }
+                                "El paquete ${updateState.info.displayVersion} está descargado y listo para instalarse."
+                            },
+                            style = MaterialTheme.typography.bodyMedium
                         )
                     }
                 },
+                confirmButton = {
+                    when {
+                        updateState.signatureConflict && updateState.savedToDownloadsLabel == null -> {
+                            Button(
+                                onClick = onExportApkToDownloads,
+                                modifier = Modifier.testTag("export_update_apk_button")
+                            ) {
+                                Text("Guardar APK en Descargas")
+                            }
+                        }
+                        updateState.signatureConflict -> {
+                            Button(
+                                onClick = onOpenAppInfoSettings,
+                                modifier = Modifier.testTag("open_app_info_uninstall_button")
+                            ) {
+                                Text("Desinstalar versión anterior")
+                            }
+                        }
+                        else -> {
+                            Button(
+                                onClick = {
+                                    if (updateState.needsInstallPermission) {
+                                        onOpenPermissionSettings()
+                                    } else {
+                                        onInstallNow(updateState.apkFilePath)
+                                    }
+                                },
+                                modifier = Modifier.testTag("install_update_button")
+                            ) {
+                                Text(
+                                    if (updateState.needsInstallPermission) {
+                                        "Permitir e instalar"
+                                    } else {
+                                        "Instalar ahora"
+                                    }
+                                )
+                            }
+                        }
+                    }
+                },
                 dismissButton = {
-                    TextButton(onClick = onDismiss) {
-                        Text("Cerrar")
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (updateState.signatureConflict && updateState.savedToDownloadsLabel == null) {
+                            TextButton(onClick = onOpenAppInfoSettings) {
+                                Text("Info de app")
+                            }
+                        }
+                        TextButton(onClick = onDismiss) {
+                            Text("Cerrar")
+                        }
                     }
                 }
             )

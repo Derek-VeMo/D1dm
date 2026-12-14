@@ -117,7 +117,8 @@ fun D1dmAppRoot(container: AppContainer) {
             settingsRepository = container.settingsRepository,
             appUpdateManager = appUpdateManager,
             storageCleanupManager = container.storageCleanupManager,
-            adBlocker = container.adBlocker
+            adBlocker = container.adBlocker,
+            filterListManager = container.filterListManager
         )
     )
     val passwordsViewModel: PasswordsViewModel = viewModel(
@@ -325,12 +326,12 @@ fun D1dmAppRoot(container: AppContainer) {
                             when (val st = updateState) {
                                 is AppUpdateState.Available -> appUpdateManager.startDownloadAndInstall(st.info)
                                 is AppUpdateState.ReadyToInstall -> {
-                                    if (st.needsInstallPermission) {
-                                        runCatching {
+                                    when {
+                                        st.signatureConflict -> appUpdateManager.showUpdateDialog()
+                                        st.needsInstallPermission -> runCatching {
                                             context.startActivity(appUpdateManager.buildUnknownSourcesSettingsIntent())
                                         }
-                                    } else {
-                                        runCatching {
+                                        else -> runCatching {
                                             context.startActivity(appUpdateManager.buildInstallIntent(st.apkFilePath))
                                         }
                                     }
@@ -380,6 +381,12 @@ fun D1dmAppRoot(container: AppContainer) {
         onOpenPermissionSettings = {
             runCatching {
                 context.startActivity(appUpdateManager.buildUnknownSourcesSettingsIntent())
+            }
+        },
+        onExportApkToDownloads = appUpdateManager::exportUpdateApkToDownloads,
+        onOpenAppInfoSettings = {
+            runCatching {
+                context.startActivity(appUpdateManager.buildAppDetailsSettingsIntent())
             }
         },
         onDismiss = appUpdateManager::dismissDialog

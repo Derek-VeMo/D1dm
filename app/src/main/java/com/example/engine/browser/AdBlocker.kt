@@ -16,6 +16,7 @@ class AdBlocker(
     val incognitoPausedByTab get() = abpEngine.incognitoPausedByTab
     val logsByTab get() = abpEngine.logsByTab
     val statsByTab get() = abpEngine.statsByTab
+    val engineRuleStats get() = abpEngine.engineRuleStats
 
     private val allowlistedHosts = hashSetOf(
         "googlevideo.com",
@@ -357,6 +358,13 @@ class AdBlocker(
         "traficfactory.com",
         "adxpansion.com",
         "twinred.com",
+        "twinrdsrv.com",
+        "twinrdengine.com",
+        "strpst.com",
+        "crakrevenue.com",
+        "irtyd.com",
+        "betteradsystem.com",
+        "lospollos.com",
         "doublepimp.com",
         "prfct.co",
         "yandexadexchange.net",
@@ -452,7 +460,16 @@ class AdBlocker(
         "outbrain",
         "mgid",
         "revcontent",
-        "adskeeper"
+        "adskeeper",
+        "strpst",
+        "crakrevenue",
+        "twinred",
+        "ero-advertising",
+        "eroadvertising",
+        "betteradsystem",
+        "adspyglass",
+        "rollerads",
+        "galaksion"
     )
 
     private val blockedPathFragments = listOf(
@@ -513,13 +530,24 @@ class AdBlocker(
         "/doubleclick/",
         "/pixel.gif",
         "/1x1.gif",
-        "/click",
-        "/redirect",
-        "/track",
-        "/telemetry",
-        "/collect",
-        "/metrics",
-        "/beacon",
+        "/click/",
+        "/click?",
+        "/click.",
+        "/clicks/",
+        "/redirect/",
+        "/redirect?",
+        "/redirect.",
+        "/track/",
+        "/track?",
+        "/track.",
+        "/telemetry/",
+        "/telemetry?",
+        "/collect/",
+        "/collect?",
+        "/metrics/",
+        "/metrics?",
+        "/beacon/",
+        "/beacon?",
         "/ad_",
         "/ads_",
         "/advertisement",
@@ -574,6 +602,21 @@ class AdBlocker(
     fun clearTabLogs(tabId: String) = abpEngine.clearTabLogs(tabId)
 
     fun reloadRules(extraRules: List<String>) = abpEngine.reloadRules(extraRules)
+
+    fun reloadFilterPacks(packRules: List<String>, customRules: List<String>? = null) =
+        abpEngine.reloadFilterPacks(packRules, customRules)
+
+    fun getCosmeticCssForHost(
+        pageHost: String?,
+        tabId: String? = null,
+        isIncognito: Boolean = false
+    ): String = abpEngine.getCosmeticCssForHost(pageHost, tabId, isIncognito)
+
+    fun getScriptletJsForHost(
+        pageHost: String?,
+        tabId: String? = null,
+        isIncognito: Boolean = false
+    ): String = abpEngine.getScriptletJsForHost(pageHost, tabId, isIncognito)
 
     fun getCspPoliciesForPage(
         pageUrl: String,
@@ -704,6 +747,76 @@ class AdBlocker(
         return evaluateRequest(requestUrl, pageHost, RequestResourceType.OTHER, tabId = null).blocked
     }
 
+    fun isSameHostOrSite(hostA: String?, hostB: String?): Boolean {
+        val a = hostA?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
+        val b = hostB?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
+        return a == b || a.endsWith(".$b") || b.endsWith(".$a")
+    }
+
+    /**
+     * Heuristic pop-under / rotating affiliate redirect detector for window.open() and forced
+     * top-level redirects where ad networks rotate fresh throwaway domains daily.
+     */
+    fun isLikelyPopunderRedirect(targetUrl: String, pageHost: String?): Boolean {
+        if (!targetUrl.startsWith("http://", ignoreCase = true) &&
+            !targetUrl.startsWith("https://", ignoreCase = true)
+        ) {
+            return false
+        }
+        val targetHost = extractHostLower(targetUrl) ?: return false
+        if (isAllowlistedHost(targetHost)) return false
+
+        val cleanPageHost = pageHost?.lowercase(Locale.ROOT)?.trimEnd('.')
+        if (cleanPageHost != null && isSameHostOrSite(targetHost, cleanPageHost)) {
+            return false
+        }
+
+        if (isHostBlocked(targetHost) ||
+            hasAdSubdomainLabel(targetHost) ||
+            blockedHostKeywords.any { targetHost.contains(it) }
+        ) {
+            return true
+        }
+
+        val lower = targetUrl.lowercase(Locale.ROOT)
+        val pathAndQuery = findPathStart(targetUrl).let { idx ->
+            if (idx in 0 until targetUrl.length) targetUrl.substring(idx).lowercase(Locale.ROOT) else ""
+        }
+
+        val hasAffiliateParams = pathAndQuery.contains("zoneid=") ||
+            pathAndQuery.contains("clickid=") ||
+            pathAndQuery.contains("click_id=") ||
+            pathAndQuery.contains("aff_id=") ||
+            pathAndQuery.contains("affid=") ||
+            pathAndQuery.contains("subid=") ||
+            pathAndQuery.contains("sub_id=") ||
+            pathAndQuery.contains("banner_id=") ||
+            pathAndQuery.contains("campaign_id=") ||
+            pathAndQuery.contains("popunder=") ||
+            pathAndQuery.contains("punder=") ||
+            pathAndQuery.contains("referrer_domain=")
+        if (hasAffiliateParams) return true
+
+        val hasRedirectPath = pathAndQuery.startsWith("/go/") ||
+            pathAndQuery.startsWith("/out/") ||
+            pathAndQuery.startsWith("/away/") ||
+            pathAndQuery.startsWith("/jump/") ||
+            pathAndQuery.startsWith("/clk/") ||
+            pathAndQuery.contains("/afu.php") ||
+            pathAndQuery.contains("/ntfc.php") ||
+            pathAndQuery.contains("/in.php?") ||
+            pathAndQuery.contains("/popunder") ||
+            pathAndQuery.contains("/pop/")
+        if (hasRedirectPath) return true
+
+        val tld = targetHost.substringAfterLast('.', "")
+        val disposablePopTld = tld in setOf("xyz", "top", "cfd", "cyou", "icu", "click", "bid", "buzz", "monster", "cam")
+        if (disposablePopTld && cleanPageHost != null && (lower.contains("?") && lower.substringAfter('?').length >= 16)) {
+            return true
+        }
+        return false
+    }
+
     private fun isAllowlistedHost(host: String): Boolean {
         if (host in allowlistedHosts) return true
         var dotIdx = host.indexOf('.')
@@ -798,112 +911,209 @@ class AdBlocker(
 
         private val POPUP_JS = """
             (function() {
-                if (!window.__d1dmPopupPatched) {
-                    window.__d1dmPopupPatched = true;
-                    var stubWin = { closed: false, close: function(){}, focus: function(){}, blur: function(){}, location: { href: '' }, document: { write: function(){}, close: function(){} } };
+                var popRe = /(doubleclick|googlesyndication|adsterra|exoclick|propeller|monetag|popads|popcash|clickadu|hilltopads|tsyndicate|realsrv|magsrv|juicyads|trafficjunky|trafficstars|trafficfactory|traficfactory|strpst|crakrevenue|twinred|twinrdsrv|irtyd|adspyglass|rollerads|admaven|galaksion|evadav|richads|onclickmax|onclickalgo|afu\.php|ntfc\.php|zoneid=|clickid=|click_id=|aff_id=|subid=|popunder|\/go\/|\/out\/|\/away\/|^intent:|^market:|^tg:|^whatsapp:)/i;
+
+                function removeMetaRefreshes(doc) {
                     try {
-                        Object.defineProperty(window, 'open', {
-                            value: function() { return stubWin; },
-                            writable: false,
-                            configurable: true
-                        });
-                    } catch (e) {
-                        window.open = function() { return stubWin; };
-                    }
-
-                    var popRe = /(doubleclick|googlesyndication|adsterra|exoclick|propeller|monetag|popads|popcash|clickadu|hilltopads|tsyndicate|realsrv|magsrv|juicyads|trafficjunky|trafficstars|admaven|galaksion|evadav|richads|afu\.php|ntfc\.php|zoneid=|popunder|^intent:|^market:|^tg:|^whatsapp:)/i;
-
-                    // Block synthetic <a target="_blank"> click popunders & forced app-scheme/affiliate links
-                    var origAnchorClick = HTMLAnchorElement && HTMLAnchorElement.prototype && HTMLAnchorElement.prototype.click;
-                    if (origAnchorClick) {
-                        HTMLAnchorElement.prototype.click = function() {
-                            var href = (this.href || '');
-                            var tgt = (this.target || '').toLowerCase();
-                            if ((tgt === '_blank' && !this.isConnected) || popRe.test(href)) {
-                                return;
+                        if (!doc || !doc.querySelectorAll) return;
+                        var metas = doc.querySelectorAll('meta[http-equiv="refresh" i]');
+                        for (var i = 0; i < metas.length; i++) {
+                            var content = metas[i].getAttribute('content') || '';
+                            var m = content.match(/url\s*=\s*['"]?([^'"\s;>]+)/i);
+                            if (m && m[1]) {
+                                var target = m[1];
+                                if (popRe.test(target) || (target.indexOf('http') === 0 && doc.location && target.indexOf(doc.location.hostname) === -1)) {
+                                    metas[i].parentNode && metas[i].parentNode.removeChild(metas[i]);
+                                }
                             }
-                            return origAnchorClick.apply(this, arguments);
-                        };
-                    }
+                        }
+                    } catch (e) {}
+                }
 
-                    // Block tracker/ad sendBeacon calls before page JS leaks telemetry
-                    if (navigator.sendBeacon) {
-                        var origBeacon = navigator.sendBeacon.bind(navigator);
-                        var beaconBlockRe = /(doubleclick|google-analytics|googletagmanager|ptracking|api\/stats\/ads|api\/stats\/atr|hotjar|clarity\.ms|mc\.yandex|exoclick|tsyndicate|adsterra|popads|collect)/i;
-                        navigator.sendBeacon = function(url, data) {
-                            if (typeof url === 'string' && beaconBlockRe.test(url)) {
-                                return true;
+                function patchWin(win) {
+                    try {
+                        if (!win || win.__d1dmPopupPatched) return;
+                        win.__d1dmPopupPatched = true;
+
+                        var stubWin = {
+                            closed: false,
+                            opener: null,
+                            top: win,
+                            self: null,
+                            close: function(){},
+                            focus: function(){},
+                            blur: function(){},
+                            moveTo: function(){},
+                            resizeTo: function(){},
+                            scrollTo: function(){},
+                            postMessage: function(){},
+                            addEventListener: function(){},
+                            removeEventListener: function(){},
+                            location: { href: '', assign: function(){}, replace: function(){} },
+                            document: { open: function(){}, write: function(){}, writeln: function(){}, close: function(){} }
+                        };
+                        stubWin.self = stubWin;
+                        try {
+                            Object.defineProperty(win, 'open', {
+                                value: function() { return stubWin; },
+                                writable: false,
+                                configurable: true
+                            });
+                        } catch (e) {
+                            win.open = function() { return stubWin; };
+                        }
+
+                        var Anchor = win.HTMLAnchorElement;
+                        if (Anchor && Anchor.prototype) {
+                            var origAnchorClick = Anchor.prototype.click;
+                            if (origAnchorClick) {
+                                Anchor.prototype.click = function() {
+                                    var href = (this.href || '');
+                                    var tgt = (this.target || '').toLowerCase();
+                                    if ((tgt === '_blank' && !this.isConnected) || popRe.test(href)) {
+                                        return;
+                                    }
+                                    return origAnchorClick.apply(this, arguments);
+                                };
                             }
-                            return origBeacon(url, data);
-                        };
-                    }
+                            var origDispatch = Anchor.prototype.dispatchEvent;
+                            if (origDispatch) {
+                                Anchor.prototype.dispatchEvent = function(evt) {
+                                    if (evt && (evt.type === 'click' || evt.type === 'mousedown' || evt.type === 'mouseup')) {
+                                        var href = (this.href || '');
+                                        var tgt = (this.target || '').toLowerCase();
+                                        if (tgt === '_blank' || !this.isConnected || popRe.test(href)) {
+                                            return false;
+                                        }
+                                    }
+                                    return origDispatch.apply(this, arguments);
+                                };
+                            }
+                        }
 
-                    // Guard history.pushState / replaceState against affiliate/redirect hijacking
-                    if (window.history) {
-                        ['pushState', 'replaceState'].forEach(function(fn) {
-                            var orig = history[fn];
-                            if (typeof orig !== 'function') return;
-                            history[fn] = function(state, title, url) {
-                                if (typeof url === 'string' && popRe.test(url)) {
+                        if (win.navigator && win.navigator.sendBeacon) {
+                            var origBeacon = win.navigator.sendBeacon.bind(win.navigator);
+                            var beaconBlockRe = /(doubleclick|google-analytics|googletagmanager|ptracking|api\/stats\/ads|api\/stats\/atr|hotjar|clarity\.ms|mc\.yandex|exoclick|tsyndicate|adsterra|popads|trafficstars|strpst|collect)/i;
+                            win.navigator.sendBeacon = function(url, data) {
+                                if (typeof url === 'string' && beaconBlockRe.test(url)) {
+                                    return true;
+                                }
+                                return origBeacon(url, data);
+                            };
+                        }
+
+                        if (win.history) {
+                            ['pushState', 'replaceState'].forEach(function(fn) {
+                                var orig = win.history[fn];
+                                if (typeof orig !== 'function') return;
+                                win.history[fn] = function(state, title, url) {
+                                    if (typeof url === 'string' && popRe.test(url)) {
+                                        return;
+                                    }
+                                    return orig.apply(win.history, arguments);
+                                };
+                            });
+                        }
+
+                        if (win.XMLHttpRequest && win.XMLHttpRequest.prototype) {
+                            var origXhrOpen = win.XMLHttpRequest.prototype.open;
+                            var origXhrSend = win.XMLHttpRequest.prototype.send;
+                            var xhrAdRe = /(doubleclick|googlesyndication|googleadservices|google-analytics|googletagmanager|ptracking|api\/stats\/ads|api\/stats\/atr|youtubei\/v1\/player\/ad_break|get_midroll_info|hotjar|clarity\.ms|mc\.yandex|exoclick|tsyndicate|adsterra|popads|taboola|outbrain|mgid|revcontent|vast\.xml|vmap\.xml)/i;
+                            win.XMLHttpRequest.prototype.open = function(method, url) {
+                                this.__d1dmUrl = (typeof url === 'string') ? url : '';
+                                this.__d1dmBlocked = xhrAdRe.test(this.__d1dmUrl);
+                                return origXhrOpen.apply(this, arguments);
+                            };
+                            win.XMLHttpRequest.prototype.send = function() {
+                                if (this.__d1dmBlocked) {
+                                    try {
+                                        Object.defineProperty(this, 'readyState', { value: 4, configurable: true });
+                                        Object.defineProperty(this, 'status', { value: 200, configurable: true });
+                                        Object.defineProperty(this, 'responseText', { value: '{}', configurable: true });
+                                        Object.defineProperty(this, 'response', { value: '{}', configurable: true });
+                                    } catch (e) {}
+                                    var self = this;
+                                    setTimeout(function() {
+                                        if (typeof self.onreadystatechange === 'function') self.onreadystatechange();
+                                        if (typeof self.onload === 'function') self.onload();
+                                    }, 0);
                                     return;
                                 }
-                                return orig.apply(history, arguments);
+                                return origXhrSend.apply(this, arguments);
                             };
-                        });
-                    }
+                        }
 
-                    // Guard XMLHttpRequest against ad/tracking beacons and telemetry leaks
-                    if (window.XMLHttpRequest && XMLHttpRequest.prototype) {
-                        var origXhrOpen = XMLHttpRequest.prototype.open;
-                        var origXhrSend = XMLHttpRequest.prototype.send;
-                        var xhrAdRe = /(doubleclick|googlesyndication|googleadservices|google-analytics|googletagmanager|ptracking|api\/stats\/ads|api\/stats\/atr|youtubei\/v1\/player\/ad_break|get_midroll_info|hotjar|clarity\.ms|mc\.yandex|exoclick|tsyndicate|adsterra|popads|taboola|outbrain|mgid|revcontent|vast\.xml|vmap\.xml)/i;
-                        XMLHttpRequest.prototype.open = function(method, url) {
-                            this.__d1dmUrl = (typeof url === 'string') ? url : '';
-                            this.__d1dmBlocked = xhrAdRe.test(this.__d1dmUrl);
-                            return origXhrOpen.apply(this, arguments);
-                        };
-                        XMLHttpRequest.prototype.send = function() {
-                            if (this.__d1dmBlocked) {
-                                try {
-                                    Object.defineProperty(this, 'readyState', { value: 4, configurable: true });
-                                    Object.defineProperty(this, 'status', { value: 200, configurable: true });
-                                    Object.defineProperty(this, 'responseText', { value: '{}', configurable: true });
-                                    Object.defineProperty(this, 'response', { value: '{}', configurable: true });
-                                } catch (e) {}
-                                var self = this;
-                                setTimeout(function() {
-                                    if (typeof self.onreadystatechange === 'function') self.onreadystatechange();
-                                    if (typeof self.onload === 'function') self.onload();
-                                }, 0);
-                                return;
-                            }
-                            return origXhrSend.apply(this, arguments);
-                        };
-                    }
+                        if (win.WebSocket) {
+                            try {
+                                var OrigWS = win.WebSocket;
+                                var wsAdRe = /(doubleclick|googlesyndication|exoclick|tsyndicate|realsrv|magsrv|trafficstars|trafficjunky|strpst|adsterra|propeller|monetag|popads|adspyglass|hotjar|clarity\.ms|mc\.yandex)/i;
+                                var WrappedWS = function(url, protocols) {
+                                    if (typeof url === 'string' && wsAdRe.test(url)) {
+                                        return {
+                                            url: url,
+                                            readyState: 3,
+                                            bufferedAmount: 0,
+                                            extensions: '',
+                                            protocol: '',
+                                            binaryType: 'blob',
+                                            send: function(){},
+                                            close: function(){},
+                                            addEventListener: function(){},
+                                            removeEventListener: function(){}
+                                        };
+                                    }
+                                    return protocols !== undefined ? new OrigWS(url, protocols) : new OrigWS(url);
+                                };
+                                WrappedWS.prototype = OrigWS.prototype;
+                                WrappedWS.CONNECTING = 0;
+                                WrappedWS.OPEN = 1;
+                                WrappedWS.CLOSING = 2;
+                                WrappedWS.CLOSED = 3;
+                                win.WebSocket = WrappedWS;
+                            } catch (e) {}
+                        }
 
-                    // Push-notification & Push-ServiceWorker ad spam defenses
-                    if (window.Notification) {
-                        try {
-                            Object.defineProperty(window.Notification, 'permission', { get: function() { return 'denied'; } });
-                            window.Notification.requestPermission = function(cb) {
-                                if (typeof cb === 'function') cb('denied');
-                                return Promise.resolve('denied');
+                        if (win.Notification) {
+                            try {
+                                Object.defineProperty(win.Notification, 'permission', { get: function() { return 'denied'; } });
+                                win.Notification.requestPermission = function(cb) {
+                                    if (typeof cb === 'function') cb('denied');
+                                    return Promise.resolve('denied');
+                                };
+                            } catch (e) {}
+                        }
+
+                        if (win.navigator && win.navigator.serviceWorker && win.navigator.serviceWorker.register) {
+                            var origSwReg = win.navigator.serviceWorker.register.bind(win.navigator.serviceWorker);
+                            var swAdRe = /(sw\.js|ntfc|push|monetag|propeller|onesignal|izooto|pushwoosh|rollerads|evadav|richads|galaksion)/i;
+                            win.navigator.serviceWorker.register = function(scriptURL) {
+                                if (typeof scriptURL === 'string' && swAdRe.test(scriptURL)) {
+                                    return Promise.reject(new Error('Blocked ad service worker'));
+                                }
+                                return origSwReg.apply(win.navigator.serviceWorker, arguments);
                             };
-                        } catch (e) {}
-                    }
+                        }
 
-                    // Block push-ad service worker registrations
-                    if (navigator.serviceWorker && navigator.serviceWorker.register) {
-                        var origSwReg = navigator.serviceWorker.register.bind(navigator.serviceWorker);
-                        var swAdRe = /(sw\.js|ntfc|push|monetag|propeller|onesignal|izooto|pushwoosh|rollerads|evadav|richads|galaksion)/i;
-                        navigator.serviceWorker.register = function(scriptURL) {
-                            if (typeof scriptURL === 'string' && swAdRe.test(scriptURL)) {
-                                return Promise.reject(new Error('Blocked ad service worker'));
-                            }
-                            return origSwReg.apply(navigator.serviceWorker, arguments);
-                        };
-                    }
+                        removeMetaRefreshes(win.document);
+                    } catch (e) {}
                 }
+
+                function patchAccessibleFrames() {
+                    try {
+                        var frames = document.querySelectorAll('iframe');
+                        for (var i = 0; i < frames.length && i < 20; i++) {
+                            try {
+                                if (frames[i].contentWindow) {
+                                    patchWin(frames[i].contentWindow);
+                                }
+                            } catch (e) {}
+                        }
+                    } catch (e) {}
+                }
+
+                patchWin(window);
+                patchAccessibleFrames();
+                setTimeout(patchAccessibleFrames, 700);
             })();
         """.trimIndent()
 
@@ -1200,27 +1410,101 @@ class AdBlocker(
                     return area > 0 ? (ix * iy) / area : 0;
                 }
 
+                function isPlayerControlNode(el) {
+                    if (!el) return false;
+                    var tag = el.tagName;
+                    if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT') return true;
+                    var role = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();
+                    if (role === 'slider' || role === 'progressbar' || role === 'button') return true;
+                    var cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+                    if ((cls.indexOf('vjs-') !== -1 || cls.indexOf('plyr') !== -1 || cls.indexOf('jw-') !== -1 ||
+                        cls.indexOf('ytp-') !== -1 || cls.indexOf('mejs-') !== -1 || cls.indexOf('shaka-') !== -1) &&
+                        cls.indexOf('-ad') === -1 && cls.indexOf('ad-') === -1 && cls.indexOf('overlay-ad') === -1) {
+                        return true;
+                    }
+                    return !!(el.closest && el.closest('.vjs-control-bar, .plyr__controls, .jw-controls, .ytp-chrome-bottom, .ytp-chrome-top'));
+                }
+
                 function neutralizeTransparentOverlays() {
                     try {
                         var vw = window.innerWidth || 360;
                         var vh = window.innerHeight || 640;
                         var videos = document.querySelectorAll('video');
-                        var firstVideoRect = videos.length > 0 ? videos[0].getBoundingClientRect() : null;
-                        var nodes = document.querySelectorAll('a[target="_blank"], div[style*="fixed"], div[style*="absolute"], div[style*="z-index"], aside[style*="fixed"]');
-                        for (var i = 0; i < nodes.length && i < 80; i++) {
-                            var el = nodes[i];
-                            if (el.__d1dmHidden || isProtected(el)) continue;
-                            if (el.querySelector && el.querySelector('video')) continue;
+                        var videoRects = [];
+                        for (var v = 0; v < videos.length && v < 8; v++) {
+                            var vr = videos[v].getBoundingClientRect();
+                            if (vr.width > 120 && vr.height > 80) {
+                                videoRects.push(vr);
+                            }
+                        }
+
+                        var candidateSet = [];
+                        var seen = [];
+                        function addCandidate(node) {
+                            if (!node || node.__d1dmHidden || seen.indexOf(node) !== -1) return;
+                            seen.push(node);
+                            candidateSet.push(node);
+                        }
+
+                        var baseNodes = document.querySelectorAll(
+                            'body > div, body > a, body > aside, body > section, a[target="_blank"], ' +
+                            '[class*="overlay" i], [class*="pop" i], [class*="interstitial" i], [id*="overlay" i], [id*="pop" i], ' +
+                            'div[style*="fixed"], div[style*="absolute"], div[style*="z-index"], aside[style*="fixed"]'
+                        );
+                        for (var i = 0; i < baseNodes.length && i < 120; i++) addCandidate(baseNodes[i]);
+
+                        for (var v2 = 0; v2 < videos.length && v2 < 5; v2++) {
+                            var p = videos[v2].parentElement;
+                            for (var d = 0; d < 2 && p && p !== document.body; d++) {
+                                var kids = p.children || [];
+                                for (var k = 0; k < kids.length && k < 20; k++) {
+                                    if (kids[k] !== videos[v2] && !kids[k].contains(videos[v2])) {
+                                        addCandidate(kids[k]);
+                                    }
+                                }
+                                p = p.parentElement;
+                            }
+                        }
+
+                        for (var idx = 0; idx < candidateSet.length && idx < 150; idx++) {
+                            var el = candidateSet[idx];
+                            if (isProtected(el) || isPlayerControlNode(el)) continue;
+                            if (el.querySelector && el.querySelector('video, .vjs-control-bar, .plyr__controls, .jw-controls')) continue;
                             var cs = window.getComputedStyle(el);
                             if (cs.position !== 'fixed' && cs.position !== 'absolute') continue;
                             var z = parseInt(cs.zIndex, 10);
-                            if (isNaN(z) || z < 200) continue;
+                            if (isNaN(z) || z < 5) continue;
                             var r = el.getBoundingClientRect();
-                            var coversScreen = cs.position === 'fixed' && r.width >= vw * 0.8 && r.height >= vh * 0.6;
-                            var coversVideo = firstVideoRect && firstVideoRect.width > 120 && rectsOverlapRatio(r, firstVideoRect) >= 0.55;
-                            var isInvisible = parseFloat(cs.opacity) < 0.08 || (cs.backgroundColor === 'rgba(0, 0, 0, 0)' && (el.textContent || '').trim().length === 0 && !el.querySelector('img, video, input, button'));
-                            var isAdLink = el.tagName === 'A' && ((el.getAttribute('href') || '').indexOf('http') === 0) && (coversScreen || coversVideo);
-                            if ((coversScreen || coversVideo) && (isInvisible || isAdLink)) {
+                            if (r.width < 24 || r.height < 24) continue;
+
+                            var coversScreen = cs.position === 'fixed' && r.width >= vw * 0.7 && r.height >= vh * 0.5;
+                            var coversAnyVideo = false;
+                            for (var vrIdx = 0; vrIdx < videoRects.length; vrIdx++) {
+                                if (rectsOverlapRatio(r, videoRects[vrIdx]) >= 0.45) {
+                                    coversAnyVideo = true;
+                                    break;
+                                }
+                            }
+                            if (!coversScreen && !coversAnyVideo) continue;
+
+                            var hasControlsInside = !!(el.querySelector && el.querySelector('input, button, [role="slider"], .vjs-control-bar, .plyr__controls'));
+                            var isInvisible = !hasControlsInside && (
+                                parseFloat(cs.opacity) < 0.1 ||
+                                (cs.backgroundColor === 'rgba(0, 0, 0, 0)' && (el.textContent || '').trim().length === 0 && !el.querySelector('img, video, input, button'))
+                            );
+                            var hrefAttr = (el.getAttribute && el.getAttribute('href')) || '';
+                            var isAdLink = el.tagName === 'A' && (el.target === '_blank' || hrefAttr.indexOf('http') === 0 || adUrlRe.test(hrefAttr));
+                            var innerAdHref = false;
+                            if (!isAdLink && el.querySelector) {
+                                var adAnchor = el.querySelector('a[target="_blank"], a[href*="http"]');
+                                if (adAnchor && !hasControlsInside && ((adAnchor.textContent || '').trim().length < 24 || adUrlRe.test(adAnchor.href || ''))) {
+                                    innerAdHref = true;
+                                }
+                            }
+                            var clsId = ((typeof el.className === 'string' ? el.className : '') + ' ' + (el.id || '')).toLowerCase();
+                            var looksLikeAdOverlay = /pop|ad-|_ad|adsbox|banner|sponsor|promo|interstitial/.test(clsId) && !hasControlsInside;
+
+                            if (isInvisible || isAdLink || innerAdHref || looksLikeAdOverlay) {
                                 hideNode(el);
                             }
                         }
@@ -1335,6 +1619,102 @@ class AdBlocker(
             adBlockEnabled -> "$YOUTUBE_AD_STRIP_JS\n$AD_COSMETIC_JS"
             blockPopups -> POPUP_JS
             else -> ""
+        }
+
+        fun buildCosmeticCssInjectionJs(css: String): String {
+            if (css.isBlank()) return ""
+            val escaped = buildString(css.length + 16) {
+                append('"')
+                for (ch in css) {
+                    when (ch) {
+                        '\\' -> append("\\\\")
+                        '"' -> append("\\\"")
+                        '\n' -> append("\\n")
+                        '\r' -> Unit
+                        '\t' -> append("\\t")
+                        else -> append(ch)
+                    }
+                }
+                append('"')
+            }
+            return """
+                (function() {
+                    var inject = function() {
+                        try {
+                            if (document.getElementById('__d1dm_abp_css')) return;
+                            var st = document.createElement('style');
+                            st.id = '__d1dm_abp_css';
+                            st.textContent = $escaped;
+                            var target = document.head || document.documentElement;
+                            if (target) target.appendChild(st);
+                        } catch (e) {}
+                    };
+                    if (document.head || document.documentElement) {
+                        inject();
+                    } else {
+                        document.addEventListener('DOMContentLoaded', inject, { once: true });
+                    }
+                })();
+            """.trimIndent()
+        }
+
+        const val SHIELD_BRIDGE_NAME = "D1dmShieldBridge"
+
+        fun buildDocumentStartBootstrapJs(): String {
+            return """
+                (function() {
+                    if (window.__d1dmDocStartRan) return;
+                    window.__d1dmDocStartRan = true;
+                    ${JsBridgeScripts.STEALTH_JS}
+                    try {
+                        var bridge = window.$SHIELD_BRIDGE_NAME;
+                        var host = (location && location.hostname) ? String(location.hostname) : '';
+                        var allowPopups = bridge && typeof bridge.shouldBlockPopups === 'function' ? !!bridge.shouldBlockPopups(host) : true;
+                        var allowAds = bridge && typeof bridge.shouldBlockAds === 'function' ? !!bridge.shouldBlockAds(host) : true;
+
+                        if (allowPopups) {
+                            $POPUP_JS
+                        }
+                        if (allowAds) {
+                            $YOUTUBE_AD_STRIP_JS
+                            if (bridge && typeof bridge.getScriptlets === 'function') {
+                                var scriptletsJs = bridge.getScriptlets(host);
+                                if (scriptletsJs) {
+                                    try { (0, eval)(scriptletsJs); } catch (e) {}
+                                }
+                            }
+                            if (bridge && typeof bridge.getCosmeticCss === 'function') {
+                                var domainCss = bridge.getCosmeticCss(host);
+                                if (domainCss) {
+                                    var applyCss = function() {
+                                        try {
+                                            if (document.getElementById('__d1dm_abp_css')) return;
+                                            var st = document.createElement('style');
+                                            st.id = '__d1dm_abp_css';
+                                            st.textContent = domainCss;
+                                            var t = document.head || document.documentElement;
+                                            if (t) t.appendChild(st);
+                                        } catch (e) {}
+                                    };
+                                    if (document.head || document.documentElement) applyCss();
+                                    document.addEventListener('DOMContentLoaded', applyCss, { once: true });
+                                }
+                            }
+                            var runCosmetic = function() {
+                                $AD_COSMETIC_JS
+                            };
+                            if (document.readyState === 'loading') {
+                                document.addEventListener('DOMContentLoaded', runCosmetic, { once: true });
+                            } else {
+                                runCosmetic();
+                            }
+                        }
+                    } catch (e) {}
+                    try {
+                        ${JsBridgeScripts.MEDIA_DETECTOR_JS}
+                    } catch (e) {}
+                })();
+            """.trimIndent()
         }
 
         fun buildCspInjectionScript(policies: List<String>): String {

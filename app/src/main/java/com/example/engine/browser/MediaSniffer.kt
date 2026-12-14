@@ -47,6 +47,41 @@ class MediaSniffer(
         "googlevideo.com/videoplayback"
     )
 
+    private val adVideoNoisePatterns = listOf(
+        "/preroll",
+        "preroll_",
+        "preroll.",
+        "/midroll",
+        "midroll_",
+        "/postroll",
+        "postroll_",
+        "vast.xml",
+        "vmap.xml",
+        "/vast/",
+        "/vast?",
+        "vast=",
+        "vpaid",
+        "/ad/",
+        "/ads/",
+        "adserver",
+        "adservice",
+        "doubleclick",
+        "googlesyndication",
+        "googleadservices",
+        "exoclick",
+        "realsrv",
+        "magsrv",
+        "tsyndicate",
+        "trafficjunky",
+        "trafficstars",
+        "trafficfactory",
+        "juicyads",
+        "adsterra",
+        "popads",
+        "strpst",
+        "adspyglass"
+    )
+
     private val gifOrJunkHints = listOf(
         "/gif/",
         ".gif",
@@ -54,11 +89,34 @@ class MediaSniffer(
         "preview",
         "thumbnail",
         "thumb_",
+        "/thumb/",
+        "/thumbs/",
+        "mediabook",
+        "storyboard",
+        "hover",
+        "sprite",
+        "promo",
+        "trailer",
+        "silent",
+        "_180p",
+        "_240p",
+        "_t.mp4",
+        "_p.mp4",
         "teaser",
-        "avatar",
-        "preroll",
-        "vast"
+        "avatar"
     )
+
+    private fun isAdVideoUrl(lowerUrl: String): Boolean {
+        return adVideoNoisePatterns.any { lowerUrl.contains(it) }
+    }
+
+    private fun isMasterManifestUrl(url: String): Boolean {
+        val clean = url.substringBefore('?').substringBefore('#').lowercase(Locale.ROOT)
+        return clean.endsWith("master.m3u8") ||
+            clean.endsWith("playlist.m3u8") ||
+            clean.endsWith("index.m3u8") ||
+            clean.endsWith("manifest.mpd")
+    }
 
     fun clearTab(tabId: String) {
         _candidatesByTab.update { it - tabId }
@@ -118,7 +176,12 @@ class MediaSniffer(
         if (ext in ignoredSegmentExtensions) return null
 
         val lowerMime = mimeHint?.lowercase(Locale.ROOT).orEmpty()
-        if (lowerMime.contains("image/")) return null
+        if (lowerMime.contains("image/") ||
+            lowerMime.contains("mp2t") ||
+            lowerMime.contains("iso.segment")
+        ) {
+            return null
+        }
 
         val isMediaExt = ext in mediaExtensions
         val isMediaMime = lowerMime.startsWith("video/") ||
@@ -136,7 +199,7 @@ class MediaSniffer(
             if (adBlocker.shouldBlock(url, resolvedHost)) return null
         }
 
-        if (ignoredNoisePatterns.any { lowerUrl.contains(it) }) return null
+        if (ignoredNoisePatterns.any { lowerUrl.contains(it) } || isAdVideoUrl(lowerUrl)) return null
 
         val resolvedMime = when {
             format == StreamFormat.HLS -> "application/vnd.apple.mpegurl"
@@ -188,12 +251,18 @@ class MediaSniffer(
         if (adBlocker.shouldBlock(url, pageHost)) return null
 
         val lowerUrl = url.lowercase(Locale.ROOT)
-        if (ignoredNoisePatterns.any { lowerUrl.contains(it) }) return null
+        if (ignoredNoisePatterns.any { lowerUrl.contains(it) } || isAdVideoUrl(lowerUrl)) return null
 
         val cleanPath = lowerUrl.substringBefore('?').substringBefore('#')
         val ext = cleanPath.substringAfterLast('.', "")
         if (ext in ignoredSegmentExtensions) return null
-        if (mimeType?.lowercase(Locale.ROOT)?.startsWith("image/") == true) return null
+        val lowerMime = mimeType?.lowercase(Locale.ROOT).orEmpty()
+        if (lowerMime.startsWith("image/") ||
+            lowerMime.contains("mp2t") ||
+            lowerMime.contains("iso.segment")
+        ) {
+            return null
+        }
 
         val format = FileTypeClassifier.detectStreamFormat(url, mimeType)
         val resolvedMime = when {
@@ -204,9 +273,9 @@ class MediaSniffer(
             else -> "video/${ext.ifBlank { "mp4" }}"
         }
 
-        // Classify muted looping videos (GIF replacements), very short < 10s clips, or tiny thumbnails
-        val shortDuration = durationSec > 0.0 && durationSec < 10.0 && format == StreamFormat.DIRECT
-        val tinyVideo = width in 1..220 && height in 1..220 && format == StreamFormat.DIRECT
+        // Classify muted looping videos (GIF/hover card replacements), short < 18s clips, or small preview thumbnails
+        val shortDuration = durationSec > 0.0 && durationSec < 18.0 && format == StreamFormat.DIRECT
+        val tinyVideo = width in 1..300 && height in 1..260 && format == StreamFormat.DIRECT
         val gifHint = format == StreamFormat.DIRECT && gifOrJunkHints.any { lowerUrl.contains(it) }
         val shortOrGif = isLoopMuted || shortDuration || tinyVideo || gifHint
         val headers = if (pageUrl.isNotBlank()) mapOf("Referer" to pageUrl) else emptyMap()
@@ -247,7 +316,7 @@ class MediaSniffer(
             val existingList = current[tabId].orEmpty()
             val existing = existingList.firstOrNull { it.url == incoming.url || (incoming.id.contains("_yt_") && it.id == incoming.id) }
             val merged = if (existing != null) {
-                val resolvedShortOrGif = if (incoming.format != StreamFormat.DIRECT || incoming.durationSec >= 12.0) {
+                val resolvedShortOrGif = if (incoming.format != StreamFormat.DIRECT || incoming.durationSec >= 20.0) {
                     incoming.isShortOrGif
                 } else {
                     existing.isShortOrGif || incoming.isShortOrGif
@@ -286,9 +355,12 @@ class MediaSniffer(
     private fun candidateComparator(): Comparator<MediaCandidate> =
         compareBy<MediaCandidate> { it.isShortOrGif }
             .thenByDescending { it.id.contains("_yt_") }
-            .thenByDescending { it.isPlaying }
             .thenByDescending { it.format != StreamFormat.DIRECT }
+            .thenByDescending { isMasterManifestUrl(it.url) }
+            .thenByDescending { it.durationSec >= 30.0 }
+            .thenByDescending { it.isPlaying }
             .thenByDescending { it.sizeBytes }
+            .thenByDescending { it.durationSec }
             .thenByDescending { it.height }
             .thenByDescending { it.detectedAt }
 
@@ -339,12 +411,23 @@ object JsBridgeScripts {
             function hasGifToken(cls) {
                 if (!cls || typeof cls !== 'string') return false;
                 var c = cls.toLowerCase();
-                return c.indexOf('gif') !== -1 || c.indexOf('sticker') !== -1 || c.indexOf('emoji') !== -1 || c.indexOf('avatar') !== -1;
+                return c.indexOf('gif') !== -1 ||
+                    c.indexOf('sticker') !== -1 ||
+                    c.indexOf('emoji') !== -1 ||
+                    c.indexOf('avatar') !== -1 ||
+                    c.indexOf('mediabook') !== -1 ||
+                    c.indexOf('storyboard') !== -1 ||
+                    c.indexOf('preview') !== -1 ||
+                    c.indexOf('thumb') !== -1 ||
+                    c.indexOf('hover') !== -1 ||
+                    c.indexOf('sprite') !== -1;
             }
 
             function isGifContainer(el) {
                 return hasGifToken(el.className) || (el.parentElement && hasGifToken(el.parentElement.className));
             }
+
+            var adSkipRe = /(doubleclick|googlesyndication|googleadservices|exoclick|realsrv|magsrv|tsyndicate|trafficjunky|trafficstars|trafficfactory|juicyads|adsterra|popads|strpst|adspyglass|preroll|midroll|postroll|vast\.xml|vmap\.xml)/i;
 
             function reportEl(el, forcePlaying) {
                 if (!el) return;
@@ -354,16 +437,18 @@ object JsBridgeScripts {
                     if (source) url = source.src || source.getAttribute('src');
                 }
                 if (!url || typeof url !== 'string') return;
-                if (url.startsWith('blob:') || url.startsWith('data:')) return;
+                if (url.startsWith('blob:') || url.startsWith('data:') || adSkipRe.test(url)) return;
                 var mime = el.getAttribute('type') || (el.tagName === 'AUDIO' ? 'audio/mp4' : 'video/mp4');
                 var dur = (typeof el.duration === 'number' && isFinite(el.duration)) ? el.duration : 0;
                 var w = el.videoWidth || el.clientWidth || 0;
                 var h = el.videoHeight || el.clientHeight || 0;
                 var hasControls = !!(el.controls || (el.hasAttribute && el.hasAttribute('controls')));
-                var loopMuted = !!(el.loop && el.muted) ||
-                    (el.muted && el.autoplay && !hasControls && (dur === 0 || dur < 15)) ||
-                    (el.muted && !hasControls && dur > 0 && dur < 12) ||
-                    isGifContainer(el);
+                var insideAnchor = !!(el.closest && el.closest('a[href]'));
+                var loopMuted = insideAnchor ||
+                    isGifContainer(el) ||
+                    !!(el.loop && el.muted) ||
+                    (el.muted && !hasControls && (dur === 0 || dur < 25)) ||
+                    (el.muted && w > 0 && w < 300 && h > 0 && h < 240);
                 var playing = !loopMuted && (!!forcePlaying || (!el.paused && !el.ended && el.readyState >= 2));
                 var dedupKey = url + '|' + (playing ? '1' : '0') + '|' + (loopMuted ? '1' : '0') + '|' + Math.round(dur);
                 if (el.__d1dmLastKey === dedupKey) return;
@@ -377,58 +462,137 @@ object JsBridgeScripts {
             var reportedUrls = window.__d1dmReportedUrls || (window.__d1dmReportedUrls = {});
             function reportUrl(url, mime, playing) {
                 if (!url || typeof url !== 'string') return;
-                if (url.startsWith('blob:') || url.startsWith('data:')) return;
-                if (reportedUrls[url]) return;
-                reportedUrls[url] = 1;
+                if (url.startsWith('blob:') || url.startsWith('data:') || adSkipRe.test(url)) return;
+                var key = url + '|' + (mime || '');
+                if (reportedUrls[key]) return;
+                reportedUrls[key] = 1;
                 try {
                     window.$BRIDGE_NAME.onMediaDetected(url, mime || '', 0, 0, 0, !!playing, false, '');
                 } catch (e) {}
             }
 
+            function isMediaContentType(ct) {
+                if (!ct || typeof ct !== 'string') return false;
+                var c = ct.toLowerCase();
+                if (c.indexOf('mp2t') !== -1 || c.indexOf('iso.segment') !== -1 || c.indexOf('image/') !== -1) return false;
+                return c.indexOf('mpegurl') !== -1 ||
+                    c.indexOf('dash+xml') !== -1 ||
+                    c.indexOf('video/') === 0 ||
+                    c.indexOf('audio/') === 0;
+            }
+
+            var mediaRe = /\.(m3u8|mpd|mp4|m4a|mp3|webm|mkv|mov)(\?|#|$)/i;
+
+            function attachDocListeners(doc) {
+                try {
+                    if (!doc || doc.__d1dmMediaDocHooked) return;
+                    doc.__d1dmMediaDocHooked = true;
+                    var onMediaEvt = function(forcePlay) {
+                        return function(e) {
+                            var t = e && e.target;
+                            if (t && (t.tagName === 'VIDEO' || t.tagName === 'AUDIO')) {
+                                reportEl(t, forcePlay);
+                            }
+                        };
+                    };
+                    doc.addEventListener('play', onMediaEvt(true), true);
+                    doc.addEventListener('playing', onMediaEvt(true), true);
+                    doc.addEventListener('pause', onMediaEvt(false), true);
+                    doc.addEventListener('loadedmetadata', onMediaEvt(false), true);
+                    doc.addEventListener('canplay', onMediaEvt(false), true);
+                    doc.addEventListener('durationchange', onMediaEvt(false), true);
+                    doc.addEventListener('volumechange', onMediaEvt(false), true);
+                } catch (e) {}
+            }
+
+            function scanDoc(doc) {
+                try {
+                    if (!doc || !doc.querySelectorAll) return;
+                    attachDocListeners(doc);
+                    var nodes = doc.querySelectorAll('video, audio');
+                    for (var i = 0; i < nodes.length && i < 80; i++) {
+                        reportEl(nodes[i], false);
+                    }
+                    var frames = doc.querySelectorAll('iframe');
+                    for (var f = 0; f < frames.length && f < 16; f++) {
+                        try {
+                            var fDoc = frames[f].contentDocument || (frames[f].contentWindow && frames[f].contentWindow.document);
+                            if (fDoc) scanDoc(fDoc);
+                        } catch (e) {}
+                    }
+                } catch (e) {}
+            }
+
             function scanDom() {
-                var nodes = document.querySelectorAll('video, audio');
-                for (var i = 0; i < nodes.length && i < 20; i++) {
-                    reportEl(nodes[i], false);
-                }
+                scanDoc(document);
             }
 
             if (!window.__d1dmHooked) {
                 window.__d1dmHooked = true;
+                attachDocListeners(document);
 
-                var onMediaEvt = function(forcePlay) {
-                    return function(e) {
-                        var t = e && e.target;
-                        if (t && (t.tagName === 'VIDEO' || t.tagName === 'AUDIO')) {
-                            reportEl(t, forcePlay);
-                        }
-                    };
-                };
-                document.addEventListener('play', onMediaEvt(true), true);
-                document.addEventListener('playing', onMediaEvt(true), true);
-                document.addEventListener('pause', onMediaEvt(false), true);
-                document.addEventListener('loadedmetadata', onMediaEvt(false), true);
-                document.addEventListener('canplay', onMediaEvt(false), true);
-
-                var mediaRe = /\.(m3u8|mpd|mp4|m4a|mp3|webm)(\?|#|$)/i;
                 var origFetch = window.fetch;
                 if (origFetch) {
                     window.fetch = function() {
-                        var url = arguments[0];
-                        if (url && typeof url === 'object' && url.url) url = url.url;
+                        var reqArg = arguments[0];
+                        var url = (reqArg && typeof reqArg === 'object' && reqArg.url) ? reqArg.url : reqArg;
                         if (typeof url === 'string' && url.indexOf('.') !== -1 && mediaRe.test(url)) {
                             reportUrl(url, '', false);
                         }
-                        return origFetch.apply(this, arguments);
+                        return origFetch.apply(this, arguments).then(function(resp) {
+                            try {
+                                if (resp && resp.headers && typeof resp.headers.get === 'function') {
+                                    var ct = resp.headers.get('content-type') || '';
+                                    var finalUrl = resp.url || url || '';
+                                    if (finalUrl && isMediaContentType(ct)) {
+                                        reportUrl(finalUrl, ct.split(';')[0].trim(), false);
+                                    }
+                                }
+                            } catch (e) {}
+                            return resp;
+                        });
                     };
                 }
 
                 var origOpen = XMLHttpRequest.prototype.open;
                 XMLHttpRequest.prototype.open = function(method, url) {
-                    if (typeof url === 'string' && url.indexOf('.') !== -1 && mediaRe.test(url)) {
-                        reportUrl(url, '', false);
+                    if (typeof url === 'string') {
+                        this.__d1dmMediaUrl = url;
+                        if (url.indexOf('.') !== -1 && mediaRe.test(url)) {
+                            reportUrl(url, '', false);
+                        }
+                    }
+                    if (!this.__d1dmMediaObs) {
+                        this.__d1dmMediaObs = true;
+                        this.addEventListener('loadend', function() {
+                            try {
+                                var ct = (this.getResponseHeader && this.getResponseHeader('content-type')) || '';
+                                var finalUrl = this.responseURL || this.__d1dmMediaUrl || '';
+                                if (finalUrl && (isMediaContentType(ct) || (finalUrl.indexOf('.') !== -1 && mediaRe.test(finalUrl)))) {
+                                    reportUrl(finalUrl, ct ? ct.split(';')[0].trim() : '', false);
+                                }
+                            } catch (e) {}
+                        });
                     }
                     return origOpen.apply(this, arguments);
                 };
+
+                if (window.MutationObserver) {
+                    var scanTimer = null;
+                    var obs = new MutationObserver(function() {
+                        if (scanTimer) return;
+                        scanTimer = setTimeout(function() {
+                            scanTimer = null;
+                            scanDom();
+                        }, 450);
+                    });
+                    var rootNode = document.documentElement || document.body;
+                    if (rootNode) {
+                        obs.observe(rootNode, { childList: true, subtree: true });
+                    }
+                }
+                setTimeout(scanDom, 1500);
+                setTimeout(scanDom, 3500);
             }
 
             scanDom();

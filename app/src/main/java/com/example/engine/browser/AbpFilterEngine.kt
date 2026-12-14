@@ -93,12 +93,35 @@ class AbpFilterEngine {
     private val _statsByTab = MutableStateFlow<Map<String, TabShieldStats>>(emptyMap())
     val statsByTab: StateFlow<Map<String, TabShieldStats>> = _statsByTab.asStateFlow()
 
+    private val _engineRuleStats = MutableStateFlow(EngineRuleStats())
+    val engineRuleStats: StateFlow<EngineRuleStats> = _engineRuleStats.asStateFlow()
+
+    @Volatile
+    private var currentListRules: List<String> = emptyList()
+
+    @Volatile
+    private var currentCustomRules: List<String> = emptyList()
+
     // Compiled rule stores swapped atomically on hot-reload
     @Volatile
-    private var compiledIndex: RuleIndex = compileRules(DEFAULT_ABP_RULES)
+    private var compiledIndex: RuleIndex = compileRules(DEFAULT_ABP_RULES).also {
+        _engineRuleStats.value = it.stats
+    }
 
     // Small per-host negative/positive LRU cache bounded to avoid memory leaks in long sessions
     private val decisionCache = ConcurrentHashMap<String, AdBlockDecision>()
+
+    private data class CosmeticRule(
+        val selector: String,
+        val includeDomains: Set<String>,
+        val excludeDomains: Set<String>
+    )
+
+    private data class ScriptletRule(
+        val parsed: ScriptletLibrary.ParsedScriptlet,
+        val includeDomains: Set<String>,
+        val excludeDomains: Set<String>
+    )
 
     private class RuleIndex(
         val blockByHost: Map<String, List<CompiledAbpRule>>,
@@ -106,11 +129,32 @@ class AbpFilterEngine {
         val generalBlockRules: List<CompiledAbpRule>,
         val generalAllowRules: List<CompiledAbpRule>,
         val cspRules: List<CompiledAbpRule>,
-        val removeParamNames: Set<String>
+        val removeParamNames: Set<String>,
+        val genericCosmeticSelectors: List<String>,
+        val cosmeticHideByDomain: Map<String, List<CosmeticRule>>,
+        val cosmeticExceptByDomain: Map<String, List<String>>,
+        val genericScriptlets: List<ScriptletRule>,
+        val scriptletsByDomain: Map<String, List<ScriptletRule>>,
+        val scriptletExceptByDomain: Map<String, List<String>>,
+        val stats: EngineRuleStats
     )
 
     fun reloadRules(extraRules: List<String>) {
-        compiledIndex = compileRules(DEFAULT_ABP_RULES + extraRules)
+        currentCustomRules = extraRules
+        val nextIndex = compileRules(DEFAULT_ABP_RULES + currentListRules + currentCustomRules)
+        compiledIndex = nextIndex
+        _engineRuleStats.value = nextIndex.stats
+        decisionCache.clear()
+    }
+
+    fun reloadFilterPacks(packRules: List<String>, customRules: List<String>? = null) {
+        currentListRules = packRules
+        if (customRules != null) {
+            currentCustomRules = customRules
+        }
+        val nextIndex = compileRules(DEFAULT_ABP_RULES + currentListRules + currentCustomRules)
+        compiledIndex = nextIndex
+        _engineRuleStats.value = nextIndex.stats
         decisionCache.clear()
     }
 
@@ -308,6 +352,61 @@ class AbpFilterEngine {
         }
     }
 
+    fun getCosmeticCssForHost(
+        pageHost: String?,
+        tabId: String? = null,
+        isIncognito: Boolean = false
+    ): String {
+        val cleanHost = normalizeHost(pageHost) ?: return ""
+        if (isDomainPaused(cleanHost, tabId, isIncognito)) return ""
+        if (matchesHostSet(cleanHost, AUTH_AND_PAYMENT_ALLOWLIST)) return ""
+
+        val idx = compiledIndex
+        val excludedSelectors = collectHostStrings(cleanHost, idx.cosmeticExceptByDomain).toHashSet()
+        val selectors = LinkedHashSet<String>()
+
+        idx.genericCosmeticSelectors.forEach { sel ->
+            if (sel !in excludedSelectors) selectors.add(sel)
+        }
+        collectHostCosmetics(cleanHost, idx.cosmeticHideByDomain).forEach { rule ->
+            val excluded = rule.excludeDomains.isNotEmpty() && matchesHostSet(cleanHost, rule.excludeDomains)
+            if (!excluded && rule.selector !in excludedSelectors) {
+                selectors.add(rule.selector)
+            }
+        }
+        if (selectors.isEmpty()) return ""
+        return selectors.take(600).joinToString(",") +
+            "{display:none!important;visibility:hidden!important;height:0!important;min-height:0!important;margin:0!important;padding:0!important;}"
+    }
+
+    fun getScriptletJsForHost(
+        pageHost: String?,
+        tabId: String? = null,
+        isIncognito: Boolean = false
+    ): String {
+        val cleanHost = normalizeHost(pageHost) ?: return ""
+        if (isDomainPaused(cleanHost, tabId, isIncognito)) return ""
+        if (matchesHostSet(cleanHost, AUTH_AND_PAYMENT_ALLOWLIST)) return ""
+
+        val idx = compiledIndex
+        val excludedDirectives = collectHostStrings(cleanHost, idx.scriptletExceptByDomain).toHashSet()
+        val active = mutableListOf<ScriptletLibrary.ParsedScriptlet>()
+
+        idx.genericScriptlets.forEach { rule ->
+            val excluded = rule.excludeDomains.isNotEmpty() && matchesHostSet(cleanHost, rule.excludeDomains)
+            if (!excluded && rule.parsed.rawDirective !in excludedDirectives) {
+                active.add(rule.parsed)
+            }
+        }
+        collectHostScriptlets(cleanHost, idx.scriptletsByDomain).forEach { rule ->
+            val excluded = rule.excludeDomains.isNotEmpty() && matchesHostSet(cleanHost, rule.excludeDomains)
+            if (!excluded && rule.parsed.rawDirective !in excludedDirectives) {
+                active.add(rule.parsed)
+            }
+        }
+        return ScriptletLibrary.buildCombinedScript(active)
+    }
+
     /**
      * Strips tracking query parameters ($removeparam) safely without altering auth/payment redirects.
      */
@@ -385,6 +484,60 @@ class AbpFilterEngine {
         return result ?: emptyList()
     }
 
+    private fun collectHostStrings(
+        host: String,
+        map: Map<String, List<String>>
+    ): List<String> {
+        if (map.isEmpty()) return emptyList()
+        var result: MutableList<String>? = map[host]?.toMutableList()
+        var dotIdx = host.indexOf('.')
+        while (dotIdx != -1) {
+            val parent = host.substring(dotIdx + 1)
+            map[parent]?.let { list ->
+                if (result == null) result = mutableListOf()
+                result!!.addAll(list)
+            }
+            dotIdx = host.indexOf('.', dotIdx + 1)
+        }
+        return result ?: emptyList()
+    }
+
+    private fun collectHostCosmetics(
+        host: String,
+        map: Map<String, List<CosmeticRule>>
+    ): List<CosmeticRule> {
+        if (map.isEmpty()) return emptyList()
+        var result: MutableList<CosmeticRule>? = map[host]?.toMutableList()
+        var dotIdx = host.indexOf('.')
+        while (dotIdx != -1) {
+            val parent = host.substring(dotIdx + 1)
+            map[parent]?.let { list ->
+                if (result == null) result = mutableListOf()
+                result!!.addAll(list)
+            }
+            dotIdx = host.indexOf('.', dotIdx + 1)
+        }
+        return result ?: emptyList()
+    }
+
+    private fun collectHostScriptlets(
+        host: String,
+        map: Map<String, List<ScriptletRule>>
+    ): List<ScriptletRule> {
+        if (map.isEmpty()) return emptyList()
+        var result: MutableList<ScriptletRule>? = map[host]?.toMutableList()
+        var dotIdx = host.indexOf('.')
+        while (dotIdx != -1) {
+            val parent = host.substring(dotIdx + 1)
+            map[parent]?.let { list ->
+                if (result == null) result = mutableListOf()
+                result!!.addAll(list)
+            }
+            dotIdx = host.indexOf('.', dotIdx + 1)
+        }
+        return result ?: emptyList()
+    }
+
     private fun matchesRule(
         rule: CompiledAbpRule,
         url: String,
@@ -428,17 +581,87 @@ class AbpFilterEngine {
         val cspRules = mutableListOf<CompiledAbpRule>()
         val removeParams = DEFAULT_REMOVE_PARAMS.toMutableSet()
 
+        val genericCosmetics = LinkedHashSet<String>()
+        val cosmeticHideByDomain = mutableMapOf<String, MutableList<CosmeticRule>>()
+        val cosmeticExceptByDomain = mutableMapOf<String, MutableList<String>>()
+
+        val genericScriptlets = mutableListOf<ScriptletRule>()
+        val scriptletsByDomain = mutableMapOf<String, MutableList<ScriptletRule>>()
+        val scriptletExceptByDomain = mutableMapOf<String, MutableList<String>>()
+
+        var networkCount = 0
+        var cosmeticCount = 0
+        var scriptletCount = 0
+
         rawRules.forEach { line ->
             val trimmed = line.trim()
             if (trimmed.isEmpty() || trimmed.startsWith("!") || trimmed.startsWith("[")) return@forEach
-            // Ignore cosmetic rules here (handled by AdBlocker cosmetic layer)
-            if (trimmed.contains("##") || trimmed.contains("#@#")) return@forEach
+
+            // Check cosmetic (#@# or ##) and scriptlet (##+js / #@#+js) rules first
+            val exceptIdx = trimmed.indexOf("#@#")
+            if (exceptIdx >= 0) {
+                val domainsPart = trimmed.substring(0, exceptIdx)
+                val body = trimmed.substring(exceptIdx + 3).trim()
+                val (includes, _) = parseDomainSpec(domainsPart)
+                if (body.startsWith("+js(") && body.endsWith(")")) {
+                    includes.forEach { d ->
+                        scriptletExceptByDomain.getOrPut(d) { mutableListOf() }.add(body)
+                    }
+                    scriptletCount++
+                } else if (isSafeCssSelector(body)) {
+                    includes.forEach { d ->
+                        cosmeticExceptByDomain.getOrPut(d) { mutableListOf() }.add(body)
+                    }
+                    cosmeticCount++
+                }
+                return@forEach
+            }
+
+            val hideIdx = trimmed.indexOf("##")
+            if (hideIdx >= 0) {
+                // Skip extended AdGuard/uBO procedural operators like #?# or ##^
+                if (hideIdx > 0 && trimmed[hideIdx - 1] == '#') return@forEach
+                val domainsPart = trimmed.substring(0, hideIdx)
+                val body = trimmed.substring(hideIdx + 2).trim()
+                if (body.isEmpty()) return@forEach
+                val (includes, excludes) = parseDomainSpec(domainsPart)
+
+                if (body.startsWith("+js(") && body.endsWith(")")) {
+                    val parsed = ScriptletLibrary.parseDirective(body) ?: return@forEach
+                    val sRule = ScriptletRule(parsed, includes, excludes)
+                    if (includes.isEmpty()) {
+                        genericScriptlets.add(sRule)
+                    } else {
+                        includes.forEach { d ->
+                            scriptletsByDomain.getOrPut(d) { mutableListOf() }.add(sRule)
+                        }
+                    }
+                    scriptletCount++
+                    return@forEach
+                }
+
+                if (isSafeCssSelector(body)) {
+                    if (includes.isEmpty() && excludes.isEmpty()) {
+                        if (genericCosmetics.size < MAX_GENERIC_COSMETICS) {
+                            genericCosmetics.add(body)
+                        }
+                    } else {
+                        val cRule = CosmeticRule(body, includes, excludes)
+                        includes.forEach { d ->
+                            cosmeticHideByDomain.getOrPut(d) { mutableListOf() }.add(cRule)
+                        }
+                    }
+                    cosmeticCount++
+                }
+                return@forEach
+            }
 
             val compiled = parseRuleLine(trimmed, removeParams) ?: return@forEach
             if (compiled.cspPolicy != null) {
                 cspRules.add(compiled)
                 return@forEach
             }
+            networkCount++
             val host = compiled.anchoredHost
             if (compiled.isException) {
                 if (host != null) {
@@ -461,8 +684,56 @@ class AbpFilterEngine {
             generalBlockRules = generalBlock,
             generalAllowRules = generalAllow,
             cspRules = cspRules,
-            removeParamNames = removeParams
+            removeParamNames = removeParams,
+            genericCosmeticSelectors = genericCosmetics.toList(),
+            cosmeticHideByDomain = cosmeticHideByDomain,
+            cosmeticExceptByDomain = cosmeticExceptByDomain,
+            genericScriptlets = genericScriptlets,
+            scriptletsByDomain = scriptletsByDomain,
+            scriptletExceptByDomain = scriptletExceptByDomain,
+            stats = EngineRuleStats(
+                networkRules = networkCount,
+                cosmeticRules = cosmeticCount,
+                scriptletRules = scriptletCount,
+                cspRules = cspRules.size
+            )
         )
+    }
+
+    private fun parseDomainSpec(raw: String): Pair<Set<String>, Set<String>> {
+        if (raw.isBlank()) return emptySet<String>() to emptySet()
+        val includes = hashSetOf<String>()
+        val excludes = hashSetOf<String>()
+        raw.split(',').forEach { token ->
+            val t = token.trim()
+            if (t.startsWith("~")) {
+                normalizeHost(t.removePrefix("~"))?.let(excludes::add)
+            } else if (t.isNotEmpty()) {
+                normalizeHost(t)?.let(includes::add)
+            }
+        }
+        return includes to excludes
+    }
+
+    private fun isSafeCssSelector(selector: String): Boolean {
+        if (selector.isBlank() || selector.length > 180) return false
+        if (selector.startsWith("^") || selector.startsWith("+js(")) return false
+        val lower = selector.lowercase(Locale.ROOT)
+        // Skip procedural uBO/ABP/AdGuard pseudo-selectors unsupported in native <style>
+        if (":has-text(" in lower ||
+            ":-abp-" in lower ||
+            ":xpath(" in lower ||
+            ":matches-css(" in lower ||
+            ":matches-attr(" in lower ||
+            ":upward(" in lower ||
+            ":remove(" in lower ||
+            ":style(" in lower ||
+            "{" in lower ||
+            "}" in lower
+        ) {
+            return false
+        }
+        return true
     }
 
     private fun parseRuleLine(
@@ -650,6 +921,7 @@ class AbpFilterEngine {
     companion object {
         private const val MAX_LOGS_PER_TAB = 120
         private const val MAX_DECISION_CACHE_SIZE = 2048
+        private const val MAX_GENERIC_COSMETICS = 500
 
         fun normalizeHost(host: String?): String? {
             val clean = host?.trim()?.lowercase(Locale.ROOT)?.trimEnd('.')
@@ -739,6 +1011,7 @@ class AbpFilterEngine {
             "||trafficjunky.net^",
             "||trafficstars.com^",
             "||trafficfactory.biz^",
+            "||traficfactory.com^",
             "||trafficforce.com^",
             "||adsterra.com^",
             "||adsterratools.com^",
@@ -769,13 +1042,44 @@ class AbpFilterEngine {
             "||rollerads.com^",
             "||pushame.com^",
             "||pushance.com^",
+            "||pushground.com^",
+            "||mondiad.com^",
+            "||zeropark.com^",
             "||adspyglass.com^",
             "||adspyglass.net^",
             "||ero-advertising.com^",
+            "||ero-advertising.net^",
             "||ero-ads.com^",
+            "||eroadvertising.com^",
             "||plugrush.com^",
             "||adxpansion.com^",
             "||twinred.com^",
+            "||twinrdsrv.com^",
+            "||twinrdengine.com^",
+            "||strpst.com^",
+            "||crakrevenue.com^",
+            "||irtyd.com^",
+            "||betteradsystem.com^",
+            "||lospollos.com^",
+            "||doublepimp.com^",
+            "||adsco.re^",
+            "||onclickads.net^",
+            "||onclickmax.com^",
+            "||onclickalgo.com^",
+            "||onclkds.com^",
+            "||onclckds.com^",
+            "||dolohen.com^",
+            "||dtscout.com^",
+            "||adnium.com^",
+            "||adsupply.com^",
+            "||algovid.com^",
+            "||buzzonclick.com^",
+            "||clksite.com^",
+            "||chaturbate.com^\$third-party,subdocument,popup",
+            "||stripchat.com^\$third-party,subdocument,popup",
+            "||bongacams.com^\$third-party,subdocument,popup",
+            "||livejasmin.com^\$third-party,subdocument,popup",
+            "||camsoda.com^\$third-party,subdocument,popup",
             "! --- Trackers, SSPs, native ads & generic 3P ad scripts ---",
             "||googletagmanager.com^",
             "||google-analytics.com^",
@@ -801,14 +1105,28 @@ class AbpFilterEngine {
             "||pushwoosh.com^\$third-party",
             "||*/afu.php^*\$third-party",
             "||*/ntfc.php^*\$third-party",
+            "||*/pop.js^*\$third-party,script",
+            "||*/popunder.js^*\$third-party,script",
             "||*/popunder^*\$third-party",
             "||*/popmagic^*\$third-party",
             "||*/adframe^*\$third-party,subdocument",
+            "||*/popup^*\$third-party,popup",
+            "||*/go/*\$third-party,popup",
+            "||*/out/*\$third-party,popup",
+            "||*/away/*\$third-party,popup",
             "*aff_id=*\$third-party,popup",
             "*click_id=*\$third-party,popup",
+            "*clickid=*\$third-party,popup",
+            "*zoneid=*\$third-party,popup",
+            "*subid=*\$third-party,popup",
             "|https://*/vast.xml\$third-party,xmlhttprequest",
             "|https://*/vmap.xml\$third-party,xmlhttprequest",
-            "*\$removeparam=fbclid|gclid|dclid|msclkid|yclid|mc_eid|mc_cid|_hsenc|_hsmi|igshid"
+            "*\$removeparam=fbclid|gclid|dclid|msclkid|yclid|mc_eid|mc_cid|_hsenc|_hsmi|igshid",
+            "! --- Built-in anti-adblock & YouTube scriptlets ---",
+            "##+js(set-constant, canRunAds, true)",
+            "##+js(set-constant, isAdBlockActive, false)",
+            "##+js(set-constant, adblock_detected, false)",
+            "youtube.com##+js(json-prune, adPlacements playerAds adSlots)"
         )
     }
 }

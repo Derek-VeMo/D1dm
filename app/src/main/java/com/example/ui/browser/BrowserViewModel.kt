@@ -841,7 +841,7 @@ class BrowserViewModel(
                 val isAudio = mime.startsWith("audio/", ignoreCase = true)
                 val isGifOrTiny = mime.equals("image/gif", true) ||
                     mime.equals("image/webp", true) ||
-                    (!isAudio && probe.contentLength in 1L..500_000L && !candidate.isPlaying && candidate.durationSec < 12.0)
+                    (!isAudio && probe.contentLength in 1L..1_800_000L && !candidate.isPlaying && candidate.durationSec < 25.0)
                 mediaSniffer.updateCandidateMetadata(
                     tabId,
                     candidate.copy(
