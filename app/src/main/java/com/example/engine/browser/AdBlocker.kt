@@ -709,8 +709,6 @@ class AdBlocker(
         val host = extractHostLower(requestUrl) ?: return AdBlockDecision(blocked = false)
         if (isAllowlistedHost(host)) return AdBlockDecision(blocked = false)
 
-        // Never apply heuristic fallback path matching to documents, iframes, scripts, or stylesheets
-        // unless the host is an explicit ad host or ad subdomain.
         val isExplicitAdHost = isHostBlocked(host) || hasAdSubdomainLabel(host) || blockedHostKeywords.any { host.contains(it) }
         if (!isExplicitAdHost && (resourceType == RequestResourceType.DOCUMENT ||
             resourceType == RequestResourceType.SUBDOCUMENT ||
@@ -729,15 +727,12 @@ class AdBlocker(
 
         val cleanPageHost = pageHost?.lowercase(Locale.ROOT)?.trimEnd('.')
         val matchedRule: String? = when {
-            cleanPageHost != null && host == cleanPageHost -> {
-                if (pathAndQuery.length >= 4) {
-                    blockedPathRegex.find(pathAndQuery)?.value?.let { "||$host$it" }
-                } else null
-            }
             isHostBlocked(host) -> "||$host^"
             hasAdSubdomainLabel(host) -> "[subdominio-ad] ||$host^"
             blockedHostKeywords.any { host.contains(it) } -> "[host-ad] $host"
-            pathAndQuery.length >= 4 -> blockedPathRegex.find(pathAndQuery)?.value?.let { "*$it*" }
+            pathAndQuery.length >= 4 && (pathAndQuery.contains("aclk") || pathAndQuery.contains("pagead") || pathAndQuery.contains("adservice") || pathAndQuery.contains("popunder") || pathAndQuery.contains("ads")) -> {
+                blockedPathRegex.find(pathAndQuery)?.value?.let { "*$it*" }
+            }
             else -> null
         }
 
@@ -1586,9 +1581,11 @@ class AdBlocker(
                 }
 
                 window.__d1dmSweepAdNodes = sweepAdNodes;
-                sweepAdNodes();
-                setTimeout(sweepAdNodes, 1000);
-                setTimeout(sweepAdNodes, 2500);
+                if (document.readyState === 'loading') {
+                    document.addEventListener('DOMContentLoaded', sweepAdNodes, { once: true });
+                } else {
+                    sweepAdNodes();
+                }
 
                 if (window.MutationObserver && !window.__d1dmAdObserver) {
                     var timer = null;
@@ -1597,7 +1594,7 @@ class AdBlocker(
                         timer = setTimeout(function() {
                             timer = null;
                             sweepAdNodes();
-                        }, 280);
+                        }, 800);
                     });
                     var rootNode = document.documentElement || document.body;
                     if (rootNode) {
