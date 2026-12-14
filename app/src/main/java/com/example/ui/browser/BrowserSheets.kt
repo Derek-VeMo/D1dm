@@ -10,11 +10,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Audiotrack
@@ -86,50 +88,72 @@ fun TabSwitcherSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            Text(
+                text = "Pestañas (${tabs.size})",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "Pestañas (${tabs.size})",
-                    style = MaterialTheme.typography.titleLarge
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = {
-                            onNewIncognitoTab()
-                            onDismiss()
-                        },
-                        modifier = Modifier.testTag("new_incognito_tab_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Security,
-                            contentDescription = "Nueva pestaña incógnito",
-                            modifier = Modifier.size(18.dp),
-                            tint = MaterialTheme.colorScheme.secondary
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text("Incógnito")
-                    }
-                    Button(
-                        onClick = {
-                            onNewNormalTab()
-                            onDismiss()
-                        },
-                        modifier = Modifier.testTag("new_normal_tab_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Add,
-                            contentDescription = "Nueva pestaña",
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text("Nueva")
-                    }
+                OutlinedButton(
+                    onClick = {
+                        onNewIncognitoTab()
+                        onDismiss()
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("new_incognito_tab_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Security,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.secondary
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "Incógnito",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Button(
+                    onClick = {
+                        onNewNormalTab()
+                        onDismiss()
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("new_normal_tab_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "Nueva pestaña",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
 
@@ -500,7 +524,7 @@ fun MediaDetectorSheet(
                         ) {
                             Column(
                                 modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 if (item.isPlaying) {
                                     Surface(
@@ -519,7 +543,7 @@ fun MediaDetectorSheet(
                                                 modifier = Modifier.size(14.dp)
                                             )
                                             Text(
-                                                text = "REPRODUCIENDO AHORA",
+                                                text = if (item.id.contains("_yt_")) "YOUTUBE DETECTADO" else "REPRODUCIENDO AHORA",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontWeight = FontWeight.Bold
                                             )
@@ -527,7 +551,10 @@ fun MediaDetectorSheet(
                                     }
                                 }
 
-                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.Top
+                                ) {
                                     val isAudio = item.mimeType.startsWith("audio/")
                                     Icon(
                                         imageVector = if (isAudio) Icons.Default.Audiotrack else Icons.Default.Videocam,
@@ -536,10 +563,14 @@ fun MediaDetectorSheet(
                                             MaterialTheme.colorScheme.secondary
                                         } else {
                                             MaterialTheme.colorScheme.primary
-                                        }
+                                        },
+                                        modifier = Modifier.padding(top = 2.dp)
                                     )
                                     Spacer(Modifier.width(10.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
                                         Text(
                                             text = item.title,
                                             style = MaterialTheme.typography.titleMedium,
@@ -551,6 +582,7 @@ fun MediaDetectorSheet(
                                                 when (item.format) {
                                                     StreamFormat.HLS -> "HLS → MP4"
                                                     StreamFormat.DASH -> "DASH → MP4"
+                                                    StreamFormat.DUAL_MP4 -> "HD MP4"
                                                     StreamFormat.DIRECT -> item.mimeType
                                                         .substringAfter('/')
                                                         .uppercase()
@@ -570,35 +602,17 @@ fun MediaDetectorSheet(
                                             color = MaterialTheme.colorScheme.primary
                                         )
 
-                                        val host = remember(item.url) {
-                                            runCatching { URI(item.url).host }.getOrNull().orEmpty()
-                                        }
-                                        if (host.isNotBlank()) {
+                                        val subtitle = item.author.takeIf { it.isNotBlank() }
+                                            ?: runCatching { URI(item.url).host }.getOrNull().orEmpty()
+                                        if (subtitle.isNotBlank()) {
                                             Text(
-                                                text = host,
+                                                text = subtitle,
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                         }
-                                    }
-                                    Spacer(Modifier.width(8.dp))
-                                    Button(
-                                        onClick = {
-                                            onDownloadCandidate(item, item.variants.firstOrNull())
-                                            onDismiss()
-                                        },
-                                        shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
-                                        modifier = Modifier.testTag("download_media_${item.id}")
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Download,
-                                            contentDescription = "Descargar multimedia",
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Descargar")
                                     }
                                 }
 
@@ -612,41 +626,114 @@ fun MediaDetectorSheet(
                                         )
                                     }
                                 } else if (item.variants.isNotEmpty()) {
+                                    val videoVariants = remember(item.variants) {
+                                        item.variants.filterNot { it.isAudioOnly }
+                                    }
+                                    val audioVariants = remember(item.variants) {
+                                        item.variants.filter { it.isAudioOnly }
+                                    }
+
                                     HorizontalDivider()
-                                    Text(
-                                        text = "Seleccionar calidad:",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        item.variants.forEach { variant ->
-                                            AssistChip(
-                                                onClick = {
-                                                    onDownloadCandidate(item, variant)
-                                                    onDismiss()
-                                                },
-                                                label = {
-                                                    Text(
-                                                        text = variant.label,
-                                                        fontWeight = FontWeight.Medium
+
+                                    if (videoVariants.isNotEmpty()) {
+                                        Text(
+                                            text = "Descargar video:",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            videoVariants.forEach { variant ->
+                                                AssistChip(
+                                                    onClick = {
+                                                        onDownloadCandidate(item, variant)
+                                                        onDismiss()
+                                                    },
+                                                    label = {
+                                                        Text(
+                                                            text = variant.label,
+                                                            fontWeight = FontWeight.Medium,
+                                                            maxLines = 1
+                                                        )
+                                                    },
+                                                    leadingIcon = {
+                                                        Icon(
+                                                            imageVector = Icons.Default.Videocam,
+                                                            contentDescription = null,
+                                                            tint = MaterialTheme.colorScheme.primary,
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                    },
+                                                    colors = AssistChipDefaults.assistChipColors(
+                                                        containerColor = MaterialTheme.colorScheme.surface
                                                     )
-                                                },
-                                                leadingIcon = {
-                                                    Icon(
-                                                        imageVector = if (variant.isAudioOnly) Icons.Default.Audiotrack else Icons.Default.Videocam,
-                                                        contentDescription = null,
-                                                        modifier = Modifier.size(14.dp)
-                                                    )
-                                                },
-                                                colors = AssistChipDefaults.assistChipColors(
-                                                    containerColor = MaterialTheme.colorScheme.surface
                                                 )
-                                            )
+                                            }
                                         }
+                                    }
+
+                                    if (audioVariants.isNotEmpty()) {
+                                        Text(
+                                            text = "Solo música / audio:",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.secondary
+                                        )
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            audioVariants.forEach { variant ->
+                                                AssistChip(
+                                                    onClick = {
+                                                        onDownloadCandidate(item, variant)
+                                                        onDismiss()
+                                                    },
+                                                    label = {
+                                                        Text(
+                                                            text = variant.label,
+                                                            fontWeight = FontWeight.Medium,
+                                                            maxLines = 1
+                                                        )
+                                                    },
+                                                    leadingIcon = {
+                                                        Icon(
+                                                            imageVector = Icons.Default.Audiotrack,
+                                                            contentDescription = null,
+                                                            tint = MaterialTheme.colorScheme.secondary,
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                    },
+                                                    colors = AssistChipDefaults.assistChipColors(
+                                                        containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    Button(
+                                        onClick = {
+                                            onDownloadCandidate(item, null)
+                                            onDismiss()
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(44.dp)
+                                            .testTag("download_media_${item.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Download,
+                                            contentDescription = "Descargar multimedia",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Descargar ahora", maxLines = 1, softWrap = false)
                                     }
                                 }
                             }

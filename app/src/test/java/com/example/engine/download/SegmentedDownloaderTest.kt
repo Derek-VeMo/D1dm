@@ -273,6 +273,67 @@ class SegmentedDownloaderTest {
         assertTrue("Expected throttling delay, took ${elapsed}ms", elapsed >= 300L)
     }
 
+    @Test
+    fun `segmented download completes cleanly when server caps 206 chunk responses`() = runBlocking {
+        val payload = ByteArray(24 * 1024) { idx -> ((idx * 13 + 5) % 251).toByte() }
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.method == "HEAD") {
+                    return MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Length", payload.size)
+                        .setHeader("Accept-Ranges", "bytes")
+                        .setHeader("Content-Type", "application/octet-stream")
+                }
+                val range = request.getHeader("Range")
+                if (range != null && range.startsWith("bytes=")) {
+                    val bounds = range.removePrefix("bytes=").split("-")
+                    val start = bounds[0].toInt()
+                    val requestedEnd = bounds[1].toIntOrNull()?.coerceAtMost(payload.lastIndex) ?: payload.lastIndex
+                    // Simulate CDN capping each 206 response to at most 1500 bytes
+                    val cappedEnd = minOf(requestedEnd, start + 1499)
+                    val slice = payload.copyOfRange(start, cappedEnd + 1)
+                    return MockResponse()
+                        .setResponseCode(206)
+                        .setHeader("Content-Range", "bytes $start-$cappedEnd/${payload.size}")
+                        .setHeader("Content-Length", slice.size)
+                        .setBody(Buffer().write(slice))
+                }
+                return MockResponse().setResponseCode(400)
+            }
+        }
+
+        val url = server.url("/capped_video.mp4").toString()
+        val id = dao.insertDownload(newEntity(url, "capped_video.mp4", DownloadType.VIDEO, connections = 4))
+
+        val downloader = SegmentedDownloader(
+            okHttpClient = CookieBridge.createSharedOkHttpClient(),
+            downloadDao = dao,
+            storageManager = storage,
+            minSegmentSizeBytes = 1024L
+        )
+
+        val result = downloader.execute(
+            taskId = id,
+            maxConnectionsLimit = 4,
+            speedLimitKBps = 0,
+            shouldPause = { false }
+        )
+
+        assertTrue("Expected success but got ${result.exceptionOrNull()}", result.isSuccess)
+        val saved = dao.getById(id)!!
+        assertEquals("video/mp4", saved.mimeType)
+        assertArrayEquals(payload, File(saved.outputUri!!).readBytes())
+    }
+
+    @Test
+    fun `normalizeMimeType strips codec parameters and infers from filename`() {
+        assertEquals("video/mp4", FileTypeClassifier.normalizeMimeType("""video/mp4; codecs="avc1.640028"""", "clip.mp4"))
+        assertEquals("video/mp4", FileTypeClassifier.normalizeMimeType("application/octet-stream", "clip.mp4"))
+        assertEquals("audio/mp4", FileTypeClassifier.normalizeMimeType(null, "track.m4a"))
+    }
+
     private fun newEntity(url: String, fileName: String, type: DownloadType, connections: Int) = DownloadEntity(
         url = url,
         fileName = fileName,

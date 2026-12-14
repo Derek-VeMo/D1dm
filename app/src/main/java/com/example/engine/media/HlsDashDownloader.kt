@@ -65,7 +65,7 @@ class HlsDashDownloader(
                     }
                 }
                 StreamFormat.DASH -> DashParser.parse(url, body).toStreamVariants()
-                StreamFormat.DIRECT -> emptyList()
+                StreamFormat.DIRECT, StreamFormat.DUAL_MP4 -> emptyList()
             }
         }.getOrDefault(emptyList())
     }
@@ -96,6 +96,18 @@ class HlsDashDownloader(
             StreamFormat.DASH -> downloadDash(
                 manifestUrl = task.url,
                 selectedVariantId = headers[HEADER_VARIANT_ID],
+                headers = headers,
+                workDir = workDir,
+                outputMp4 = outputMp4,
+                rateLimiter = rateLimiter,
+                shouldPause = shouldPause,
+                onStatus = onStatus,
+                onProgress = onProgress
+            )
+            StreamFormat.DUAL_MP4 -> downloadDualMp4(
+                videoUrl = task.url,
+                audioUrl = headers[HEADER_AUDIO_URL],
+                connectionsCount = task.connectionsCount,
                 headers = headers,
                 workDir = workDir,
                 outputMp4 = outputMp4,
@@ -643,7 +655,308 @@ class HlsDashDownloader(
         return cipher.doFinal(encrypted)
     }
 
+    private suspend fun downloadDualMp4(
+        videoUrl: String,
+        audioUrl: String?,
+        connectionsCount: Int,
+        headers: Map<String, String>,
+        workDir: File,
+        outputMp4: File,
+        rateLimiter: RateLimiter,
+        shouldPause: () -> Boolean,
+        onStatus: suspend (DownloadStatus) -> Unit,
+        onProgress: suspend (Long, Long, Long) -> Unit
+    ) {
+        val videoFile = File(workDir, "dual_video.mp4")
+        val audioFile = audioUrl?.takeIf { it.isNotBlank() }?.let { File(workDir, "dual_audio.mp4") }
+
+        val videoLen = probeLength(videoUrl, headers)
+        val audioLen = if (audioUrl != null && audioFile != null) probeLength(audioUrl, headers) else 0L
+        val combinedTotal = (if (videoLen > 0L) videoLen else 0L) + (if (audioLen > 0L) audioLen else 0L)
+        val downloadedBytes = AtomicLong(0L)
+        val windowBytes = AtomicLong(0L)
+        val lastProgressTick = AtomicLong(System.currentTimeMillis())
+
+        suspend fun reportChunkBytes(delta: Long) {
+            val totalDl = downloadedBytes.addAndGet(delta)
+            windowBytes.addAndGet(delta)
+            val now = System.currentTimeMillis()
+            val prev = lastProgressTick.get()
+            if (now - prev >= 450L && lastProgressTick.compareAndSet(prev, now)) {
+                val elapsedMs = (now - prev).coerceAtLeast(1L)
+                val speed = (windowBytes.getAndSet(0L) * 1000L) / elapsedMs
+                onProgress(totalDl, combinedTotal.coerceAtLeast(totalDl), speed)
+            }
+        }
+
+        coroutineScope {
+            val videoJob = async(Dispatchers.IO) {
+                downloadTrackFile(
+                    url = videoUrl,
+                    outFile = videoFile,
+                    knownLength = videoLen,
+                    chunks = connectionsCount.coerceIn(1, 6),
+                    headers = headers,
+                    rateLimiter = rateLimiter,
+                    shouldPause = shouldPause,
+                    onBytes = { reportChunkBytes(it) }
+                )
+            }
+            val audioJob = if (audioUrl != null && audioFile != null) {
+                async(Dispatchers.IO) {
+                    downloadTrackFile(
+                        url = audioUrl,
+                        outFile = audioFile,
+                        knownLength = audioLen,
+                        chunks = 2,
+                        headers = headers,
+                        rateLimiter = rateLimiter,
+                        shouldPause = shouldPause,
+                        onBytes = { reportChunkBytes(it) }
+                    )
+                }
+            } else null
+
+            videoJob.await()
+            audioJob?.await()
+        }
+
+        if (shouldPause()) throw DownloadPausedException()
+        onProgress(downloadedBytes.get(), combinedTotal.coerceAtLeast(downloadedBytes.get()), 0L)
+        onStatus(DownloadStatus.MERGING)
+
+        if (outputMp4.exists()) outputMp4.delete()
+        val remuxed = Media3Mp4Remuxer.remuxMp4Files(
+            primaryFile = videoFile,
+            secondaryAudioFile = audioFile,
+            outputFile = outputMp4
+        )
+        if (!remuxed) {
+            if (outputMp4.exists()) outputMp4.delete()
+            muxToMp4WithMedia3(
+                videoUri = Uri.fromFile(videoFile),
+                videoMimeType = MimeTypes.VIDEO_MP4,
+                audioUri = audioFile?.let { Uri.fromFile(it) },
+                audioMimeType = if (audioFile != null) MimeTypes.AUDIO_MP4 else null,
+                outputPath = outputMp4.absolutePath
+            )
+        }
+    }
+
+    private fun probeLength(url: String, headers: Map<String, String>): Long {
+        val headReq = Request.Builder()
+            .url(url)
+            .head()
+            .applyHeaders(headers)
+            .build()
+        val fromHead = runCatching {
+            okHttpClient.newCall(headReq).execute().use { resp ->
+                if (resp.isSuccessful) resp.header("Content-Length")?.toLongOrNull() ?: -1L else -1L
+            }
+        }.getOrDefault(-1L)
+        if (fromHead > 0L) return fromHead
+
+        val rangeReq = Request.Builder()
+            .url(url)
+            .get()
+            .header("Range", "bytes=0-0")
+            .applyHeaders(headers)
+            .build()
+        return runCatching {
+            okHttpClient.newCall(rangeReq).execute().use { resp ->
+                if (resp.code == 206) {
+                    val contentRange = resp.header("Content-Range")
+                    val slashPart = contentRange?.substringAfter('/', "")?.trim()
+                    if (!slashPart.isNullOrEmpty() && slashPart != "*") {
+                        slashPart.toLongOrNull() ?: -1L
+                    } else -1L
+                } else if (resp.isSuccessful) {
+                    resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                } else {
+                    -1L
+                }
+            }
+        }.getOrDefault(-1L)
+    }
+
+    private suspend fun downloadTrackFile(
+        url: String,
+        outFile: File,
+        knownLength: Long,
+        chunks: Int,
+        headers: Map<String, String>,
+        rateLimiter: RateLimiter,
+        shouldPause: () -> Boolean,
+        onBytes: suspend (Long) -> Unit
+    ) {
+        if (knownLength > 512_000L && chunks > 1) {
+            val partFiles = ArrayList<File>(chunks)
+            val chunkSize = knownLength / chunks
+            val usedRanges = runCatching {
+                coroutineScope {
+                    (0 until chunks).map { idx ->
+                        val start = idx * chunkSize
+                        val end = if (idx == chunks - 1) knownLength - 1L else ((idx + 1) * chunkSize) - 1L
+                        val partFile = File(outFile.parentFile, "${outFile.name}.part$idx")
+                        partFiles.add(partFile)
+                        async(Dispatchers.IO) {
+                            downloadExactByteRange(
+                                url = url,
+                                outFile = partFile,
+                                start = start,
+                                end = end,
+                                headers = headers,
+                                rateLimiter = rateLimiter,
+                                shouldPause = shouldPause,
+                                onBytes = onBytes
+                            )
+                        }
+                    }.awaitAll()
+                }
+            }
+            if (usedRanges.isSuccess) {
+                FileOutputStream(outFile).use { fos ->
+                    partFiles.forEach { part ->
+                        part.inputStream().use { it.copyTo(fos) }
+                        part.delete()
+                    }
+                }
+                if (outFile.length() == knownLength) {
+                    return
+                }
+                outFile.delete()
+            } else {
+                partFiles.forEach { it.delete() }
+                if (usedRanges.exceptionOrNull() is DownloadPausedException) {
+                    throw usedRanges.exceptionOrNull()!!
+                }
+            }
+        }
+
+        // Single-stream fallback with Content-Length verification & Range continuation if needed
+        var totalWritten = 0L
+        var expectedLen = knownLength
+        var useRangeResume = false
+        var hops = 0
+        if (outFile.exists()) outFile.delete()
+
+        while (true) {
+            val reqBuilder = Request.Builder().url(url).applyHeaders(headers)
+            if (useRangeResume) {
+                val endTarget = if (expectedLen > 0L) (expectedLen - 1L).toString() else ""
+                reqBuilder.header("Range", "bytes=$totalWritten-$endTarget")
+            }
+
+            var needMore = false
+            okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful && resp.code != 206) {
+                    throw IOException("HTTP ${resp.code} al descargar pista")
+                }
+                if (useRangeResume && resp.code != 206) {
+                    throw IOException("El servidor no permitió reanudar la pista (${resp.code})")
+                }
+                if (!useRangeResume) {
+                    val headerLen = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                    if (headerLen > 0L) expectedLen = headerLen
+                }
+                val body = resp.body ?: throw IOException("Respuesta vacía")
+                var bytesThisHop = 0L
+                FileOutputStream(outFile, useRangeResume).use { fos ->
+                    val buf = ByteArray(16 * 1024)
+                    val ins = body.byteStream()
+                    while (true) {
+                        if (shouldPause()) throw DownloadPausedException()
+                        val n = ins.read(buf)
+                        if (n == -1) break
+                        if (n == 0) continue
+                        rateLimiter.acquire(n)
+                        fos.write(buf, 0, n)
+                        totalWritten += n
+                        bytesThisHop += n
+                        onBytes(n.toLong())
+                    }
+                }
+
+                if (expectedLen > 0L && totalWritten < expectedLen) {
+                    hops++
+                    if (bytesThisHop <= 0L || hops > 16) {
+                        throw IOException("Pista incompleta ($totalWritten / $expectedLen bytes)")
+                    }
+                    useRangeResume = true
+                    needMore = true
+                }
+            }
+            if (!needMore) break
+        }
+
+        if (outFile.length() <= 0L || (expectedLen > 0L && outFile.length() != expectedLen)) {
+            throw IOException("Archivo de pista inválido (${outFile.length()} / $expectedLen bytes)")
+        }
+    }
+
+    private suspend fun downloadExactByteRange(
+        url: String,
+        outFile: File,
+        start: Long,
+        end: Long,
+        headers: Map<String, String>,
+        rateLimiter: RateLimiter,
+        shouldPause: () -> Boolean,
+        onBytes: suspend (Long) -> Unit
+    ) {
+        val expectedBytes = (end - start) + 1L
+        var cursor = start
+        var hops = 0
+        if (outFile.exists()) outFile.delete()
+
+        while (cursor <= end) {
+            if (shouldPause()) throw DownloadPausedException()
+            val req = Request.Builder()
+                .url(url)
+                .header("Range", "bytes=$cursor-$end")
+                .applyHeaders(headers)
+                .build()
+
+            var bytesThisHop = 0L
+            okHttpClient.newCall(req).execute().use { resp ->
+                if (resp.code != 206) {
+                    throw IOException("Range no soportado (${resp.code})")
+                }
+                val body = resp.body ?: throw IOException("Cuerpo vacío")
+                FileOutputStream(outFile, cursor > start).use { fos ->
+                    val buf = ByteArray(16 * 1024)
+                    val ins = body.byteStream()
+                    while (cursor <= end) {
+                        if (shouldPause()) throw DownloadPausedException()
+                        val n = ins.read(buf)
+                        if (n == -1) break
+                        if (n == 0) continue
+                        val maxAllowed = ((end - cursor) + 1L).coerceAtMost(n.toLong()).toInt()
+                        if (maxAllowed <= 0) break
+                        rateLimiter.acquire(maxAllowed)
+                        fos.write(buf, 0, maxAllowed)
+                        cursor += maxAllowed
+                        bytesThisHop += maxAllowed
+                        onBytes(maxAllowed.toLong())
+                    }
+                }
+            }
+
+            if (cursor <= end) {
+                hops++
+                if (bytesThisHop <= 0L || hops > 24) {
+                    throw IOException("Fragmento de pista incompleto ($cursor / ${end + 1})")
+                }
+            }
+        }
+
+        if (outFile.length() != expectedBytes) {
+            throw IOException("Tamaño de fragmento inesperado (${outFile.length()} != $expectedBytes)")
+        }
+    }
+
     companion object {
         const val HEADER_VARIANT_ID = "X-D1dm-Variant-Id"
+        const val HEADER_AUDIO_URL = "X-D1dm-Audio-Url"
     }
 }

@@ -143,3 +143,18 @@ interface BrowserDao {
         }
     }
 }
+
+@Dao
+interface PasswordDao {
+    @Query("SELECT * FROM passwords ORDER BY siteName ASC")
+    fun observePasswords(): Flow<List<PasswordEntity>>
+
+    @Query("SELECT * FROM passwords WHERE id = :id")
+    suspend fun getPasswordById(id: Long): PasswordEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertPassword(entity: PasswordEntity): Long
+
+    @Query("DELETE FROM passwords WHERE id = :id")
+    suspend fun deletePassword(id: Long)
+}

@@ -27,5 +27,10 @@ object Formatters {
         return fmt.format(Date(millis))
     }
 
-    fun folderHint(type: DownloadType): String = "Descargas/D1dm/${type.folderName}"
+    fun folderHint(type: DownloadType): String = when (type) {
+        DownloadType.VIDEO -> "Películas/D1dm"
+        DownloadType.AUDIO -> "Música/D1dm"
+        DownloadType.IMAGE -> "Imágenes/D1dm"
+        else -> "Descargas/D1dm/${type.folderName}"
+    }
 }

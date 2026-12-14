@@ -17,7 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -103,20 +103,32 @@ class SegmentedDownloader(
                         }
                     }
                 )
+                if (!mergedFile.exists() || mergedFile.length() <= 0L) {
+                    throw IOException("El archivo multimedia generado está vacío")
+                }
+                val finalMime = if (task.downloadType == com.example.domain.model.DownloadType.AUDIO) {
+                    FileTypeClassifier.normalizeMimeType(task.mimeType, task.fileName)
+                } else {
+                    "video/mp4"
+                }
+                val finalLength = mergedFile.length()
                 val outputUri = storageManager.saveCompletedFile(
                     sourceFile = mergedFile,
                     fileName = task.fileName,
-                    mimeType = "video/mp4",
+                    mimeType = finalMime,
                     type = task.downloadType
                 )
+                storageManager.cleanupTempFiles(taskId)
                 val doneEntity = downloadDao.getById(taskId)
                 if (doneEntity != null) {
                     downloadDao.updateDownload(
                         doneEntity.copy(
                             status = DownloadStatus.COMPLETED.name,
+                            mimeType = finalMime,
                             outputUri = outputUri,
                             speedBytesPerSec = 0L,
-                            downloadedBytes = doneEntity.totalBytes.coerceAtLeast(doneEntity.downloadedBytes),
+                            totalBytes = finalLength,
+                            downloadedBytes = finalLength,
                             updatedAt = System.currentTimeMillis()
                         )
                     )
@@ -201,7 +213,10 @@ class SegmentedDownloader(
             } else {
                 entity.fileName
             }
-            val resolvedMime = probe.mimeType ?: entity.mimeType
+            val resolvedMime = FileTypeClassifier.normalizeMimeType(
+                mimeType = probe.mimeType ?: entity.mimeType,
+                fileName = resolvedName
+            )
             val resolvedType = FileTypeClassifier.classify(resolvedName, resolvedMime)
 
             val planned = planSegments(
@@ -257,7 +272,10 @@ class SegmentedDownloader(
 
         // Launch progress & speed ticker
         coroutineScope {
-            val pendingOrIncomplete = existingSegments.filter { it.status != SegmentStatus.COMPLETED }
+            val pendingOrIncomplete = existingSegments.filter { seg ->
+                seg.status != SegmentStatus.COMPLETED ||
+                    (seg.endByte >= 0 && (seg.startByte + seg.downloadedBytes) <= seg.endByte)
+            }
             if (pendingOrIncomplete.isNotEmpty()) {
                 val jobs = pendingOrIncomplete.map { segment ->
                     async(Dispatchers.IO) {
@@ -305,16 +323,27 @@ class SegmentedDownloader(
         }
 
         val finalEntity = downloadDao.getById(taskId) ?: entity
-        val resolvedTotal = if (finalEntity.totalBytes > 0) finalEntity.totalBytes else tempFile.length()
+        val actualFileLen = tempFile.length()
+        if (actualFileLen <= 0L) {
+            throw IOException("El archivo descargado está vacío")
+        }
+        if (finalEntity.totalBytes > 0L && actualFileLen != finalEntity.totalBytes) {
+            throw IOException("Descarga incompleta ($actualFileLen / ${finalEntity.totalBytes} bytes)")
+        }
+
+        val resolvedTotal = if (finalEntity.totalBytes > 0) finalEntity.totalBytes else actualFileLen
+        val finalMime = FileTypeClassifier.normalizeMimeType(finalEntity.mimeType, finalEntity.fileName)
         val outputUri = storageManager.saveCompletedFile(
             sourceFile = tempFile,
             fileName = finalEntity.fileName,
-            mimeType = finalEntity.mimeType,
-            type = FileTypeClassifier.classify(finalEntity.fileName, finalEntity.mimeType)
+            mimeType = finalMime,
+            type = FileTypeClassifier.classify(finalEntity.fileName, finalMime)
         )
+        storageManager.cleanupTempFiles(taskId)
 
         downloadDao.updateDownload(
             finalEntity.copy(
+                mimeType = finalMime,
                 totalBytes = resolvedTotal,
                 downloadedBytes = resolvedTotal,
                 speedBytesPerSec = 0L,
@@ -340,8 +369,9 @@ class SegmentedDownloader(
         bytesWindow: AtomicLong,
         shouldPause: () -> Boolean
     ) {
-        val currentOffset = segment.startByte + segment.downloadedBytes
-        if (segment.endByte >= 0 && currentOffset > segment.endByte) {
+        var writePos = segment.startByte + segment.downloadedBytes
+        var segDownloaded = segment.downloadedBytes
+        if (segment.endByte >= 0 && writePos > segment.endByte) {
             downloadDao.updateSegmentProgress(
                 taskId,
                 segment.segmentIndex,
@@ -358,111 +388,164 @@ class SegmentedDownloader(
             SegmentStatus.DOWNLOADING.name
         )
 
-        val requestBuilder = Request.Builder()
-            .url(url)
-            .applyHeaders(headers)
-
         val useRange = supportsRange && segment.endByte >= 0
-        if (useRange) {
-            requestBuilder.header("Range", "bytes=$currentOffset-${segment.endByte}")
-        }
+        var activeUseRange = useRange
+        var continuationHops = 0
+        var zeroProgressHops = 0
+        val buffer = ByteArray(16 * 1024)
+        var lastDbSave = System.currentTimeMillis()
 
-        val response = okHttpClient.newCall(requestBuilder.build()).execute()
-        response.use { resp ->
-            if (!resp.isSuccessful && resp.code != 206) {
-                downloadDao.updateSegmentProgress(
-                    taskId,
-                    segment.segmentIndex,
-                    segment.downloadedBytes,
-                    SegmentStatus.FAILED.name
-                )
-                throw IOException("HTTP ${resp.code} en segmento ${segment.segmentIndex}")
-            }
-
-            // If we requested a sub-range (> 0) and the server ignored Range and sent 200 OK,
-            // only segment 0 can safely rewrite from byte 0; other segments must abort.
-            val serverReturnedPartial = resp.code == 206
-            var writeStartOffset = currentOffset
-            var segDownloaded = segment.downloadedBytes
-            if (useRange && !serverReturnedPartial) {
-                if (segment.segmentIndex > 0) {
-                    throw IOException("El servidor ignoró el encabezado Range")
-                }
-                totalDownloaded.addAndGet(-segDownloaded)
-                segDownloaded = 0L
-                writeStartOffset = 0L
-            }
-
-            val body = resp.body ?: throw IOException("Cuerpo vacío del servidor")
-            val buffer = ByteArray(16 * 1024)
-            var lastDbSave = System.currentTimeMillis()
-
-            FileChannel.open(
-                tempFile.toPath(),
-                StandardOpenOption.CREATE,
-                StandardOpenOption.WRITE
-            ).use { channel ->
-                var writePos = writeStartOffset
-                val inputStream = body.byteStream()
-                while (coroutineScopeActive()) {
+        FileChannel.open(
+            tempFile.toPath(),
+            StandardOpenOption.CREATE,
+            StandardOpenOption.WRITE
+        ).use { channel ->
+            try {
+                while (true) {
+                    kotlin.coroutines.coroutineContext.ensureActive()
                     if (shouldPause()) {
-                        downloadDao.updateSegmentProgress(
-                            taskId,
-                            segment.segmentIndex,
-                            segDownloaded,
-                            SegmentStatus.PENDING.name
-                        )
                         throw DownloadPausedException()
                     }
-                    val read = inputStream.read(buffer)
-                    if (read == -1) break
-                    if (read == 0) continue
 
-                    rateLimiter.acquire(read)
-
-                    val maxAllowed = if (useRange && serverReturnedPartial && segment.endByte >= 0) {
-                        ((segment.endByte - writePos) + 1).toInt().coerceAtMost(read)
-                    } else {
-                        read
-                    }
-                    if (maxAllowed <= 0) break
-
-                    val byteBuf = ByteBuffer.wrap(buffer, 0, maxAllowed)
-                    while (byteBuf.hasRemaining()) {
-                        writePos += channel.write(byteBuf, writePos)
+                    val requestBuilder = Request.Builder()
+                        .url(url)
+                        .applyHeaders(headers)
+                    if (activeUseRange) {
+                        requestBuilder.header("Range", "bytes=$writePos-${segment.endByte}")
                     }
 
-                    segDownloaded += maxAllowed
-                    totalDownloaded.addAndGet(maxAllowed.toLong())
-                    bytesWindow.addAndGet(maxAllowed.toLong())
+                    var shouldContinue = false
+                    okHttpClient.newCall(requestBuilder.build()).execute().use { resp ->
+                        if (!resp.isSuccessful && resp.code != 206) {
+                            downloadDao.updateSegmentProgress(
+                                taskId,
+                                segment.segmentIndex,
+                                segDownloaded,
+                                SegmentStatus.PENDING.name
+                            )
+                            throw IOException("HTTP ${resp.code} en segmento ${segment.segmentIndex}")
+                        }
 
-                    val now = System.currentTimeMillis()
-                    if (now - lastDbSave >= 1000L) {
-                        downloadDao.updateSegmentProgress(
-                            taskId,
-                            segment.segmentIndex,
-                            segDownloaded,
-                            SegmentStatus.DOWNLOADING.name
-                        )
-                        lastDbSave = now
+                        val serverReturnedPartial = resp.code == 206
+                        if (activeUseRange && !serverReturnedPartial) {
+                            if (segment.segmentIndex > 0) {
+                                throw IOException("El servidor ignoró el encabezado Range")
+                            }
+                            // Server ignored Range on segment 0 and is sending full 200 OK stream
+                            totalDownloaded.addAndGet(-segDownloaded)
+                            segDownloaded = 0L
+                            writePos = 0L
+                            activeUseRange = false
+                        }
+
+                        val body = resp.body ?: throw IOException("Cuerpo vacío del servidor")
+                        val responseContentLen = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                        var bytesThisHop = 0L
+                        val inputStream = body.byteStream()
+
+                        while (true) {
+                            kotlin.coroutines.coroutineContext.ensureActive()
+                            if (shouldPause()) {
+                                throw DownloadPausedException()
+                            }
+                            val read = inputStream.read(buffer)
+                            if (read == -1) break
+                            if (read == 0) continue
+
+                            rateLimiter.acquire(read)
+
+                            val maxAllowed = if (activeUseRange && serverReturnedPartial && segment.endByte >= 0) {
+                                ((segment.endByte - writePos) + 1).toInt().coerceAtMost(read)
+                            } else {
+                                read
+                            }
+                            if (maxAllowed <= 0) break
+
+                            val byteBuf = ByteBuffer.wrap(buffer, 0, maxAllowed)
+                            while (byteBuf.hasRemaining()) {
+                                writePos += channel.write(byteBuf, writePos)
+                            }
+
+                            segDownloaded += maxAllowed
+                            bytesThisHop += maxAllowed
+                            totalDownloaded.addAndGet(maxAllowed.toLong())
+                            bytesWindow.addAndGet(maxAllowed.toLong())
+
+                            val now = System.currentTimeMillis()
+                            if (now - lastDbSave >= 1000L) {
+                                downloadDao.updateSegmentProgress(
+                                    taskId,
+                                    segment.segmentIndex,
+                                    segDownloaded,
+                                    SegmentStatus.DOWNLOADING.name
+                                )
+                                lastDbSave = now
+                            }
+
+                            if (activeUseRange && serverReturnedPartial && segment.endByte >= 0 && writePos > segment.endByte) {
+                                break
+                            }
+                        }
+
+                        if (activeUseRange && segment.endByte >= 0) {
+                            if (writePos <= segment.endByte) {
+                                continuationHops++
+                                if (bytesThisHop == 0L) zeroProgressHops++ else zeroProgressHops = 0
+                                if (continuationHops > 32 || zeroProgressHops >= 3) {
+                                    downloadDao.updateSegmentProgress(
+                                        taskId,
+                                        segment.segmentIndex,
+                                        segDownloaded,
+                                        SegmentStatus.PENDING.name
+                                    )
+                                    throw IOException("Segmento ${segment.segmentIndex} incompleto ($writePos/${segment.endByte + 1})")
+                                }
+                                shouldContinue = true
+                            }
+                        } else if (responseContentLen > 0L && writePos < responseContentLen) {
+                            downloadDao.updateSegmentProgress(
+                                taskId,
+                                segment.segmentIndex,
+                                segDownloaded,
+                                SegmentStatus.PENDING.name
+                            )
+                            throw IOException("Descarga interrumpida ($writePos / $responseContentLen bytes)")
+                        }
                     }
 
-                    if (useRange && serverReturnedPartial && segment.endByte >= 0 && writePos > segment.endByte) {
-                        break
-                    }
+                    if (!shouldContinue) break
                 }
+            } catch (cancelled: CancellationException) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    downloadDao.updateSegmentProgress(
+                        taskId,
+                        segment.segmentIndex,
+                        segDownloaded,
+                        SegmentStatus.PENDING.name
+                    )
+                }
+                throw cancelled
             }
+        }
 
+        kotlin.coroutines.coroutineContext.ensureActive()
+        if (activeUseRange && segment.endByte >= 0 && writePos <= segment.endByte) {
             downloadDao.updateSegmentProgress(
                 taskId,
                 segment.segmentIndex,
                 segDownloaded,
-                SegmentStatus.COMPLETED.name
+                SegmentStatus.PENDING.name
             )
+            throw IOException("Segmento ${segment.segmentIndex} incompleto")
         }
-    }
 
-    private suspend fun coroutineScopeActive(): Boolean = kotlin.coroutines.coroutineContext.isActive
+        downloadDao.updateSegmentProgress(
+            taskId,
+            segment.segmentIndex,
+            segDownloaded,
+            SegmentStatus.COMPLETED.name
+        )
+    }
 
     fun probe(url: String, headers: Map<String, String> = emptyMap()): HttpProbeResult {
         val headRequest = Request.Builder()

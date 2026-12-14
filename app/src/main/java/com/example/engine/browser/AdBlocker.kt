@@ -652,11 +652,6 @@ class AdBlocker {
                 if (window.__d1dmAdSweepInit) return;
                 window.__d1dmAdSweepInit = true;
 
-                var host = (location.hostname || '').toLowerCase();
-                if (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be') {
-                    return;
-                }
-
                 var adUrlRe = /(^|[/.])(doubleclick|googlesyndication|googleadservices|adservice|adserver|adsystem|adnxs|criteo|taboola|outbrain|mgid|exoclick|adsterra|highperformanceformat|profitabledisplaynetwork|topcreativeformat|popads|popcash|propellerads|monetag|admaven|adcash|tsyndicate|magsrv|realsrv|juicyads|trafficjunky|hilltopads|clickadu|revcontent|adskeeper|pubmatic|openx|rubiconproject|smartadserver|mediavine|ezoic|freestar|nitropay|vidoomy|seedtag|teads|connatix|aniview|adspyglass|bidgear|galaksion|evadav|richads|aclk|pagead|popunder|preroll|vast|vpaid)([/.?=&]|$)/i;
 
                 function isProtected(el) {

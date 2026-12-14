@@ -43,9 +43,12 @@ class DownloadRepository(
         )
 
         val resolvedMime = when {
-            streamFormat != StreamFormat.DIRECT -> "video/mp4"
-            !mimeType.isNullOrBlank() -> mimeType
-            else -> "application/octet-stream"
+            streamFormat != StreamFormat.DIRECT -> {
+                FileTypeClassifier.normalizeMimeType(mimeType, fileName)
+                    .takeIf { it.startsWith("video/") || it.startsWith("audio/") }
+                    ?: "video/mp4"
+            }
+            else -> FileTypeClassifier.normalizeMimeType(mimeType, fileName)
         }
         val type = FileTypeClassifier.classify(fileName, resolvedMime)
         val now = System.currentTimeMillis()

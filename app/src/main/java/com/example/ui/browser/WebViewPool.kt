@@ -2,6 +2,8 @@ package com.example.ui.browser
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.os.Handler
+import android.os.Looper
 import android.os.Message
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
@@ -39,12 +41,14 @@ class WebViewPool(
     private val onAdBlocked: () -> Unit,
     private val onPopupBlocked: () -> Unit,
     private val onOpenNewTab: (url: String, isIncognito: Boolean) -> Unit,
+    private val onLinkLongPressed: (linkUrl: String, linkText: String, imageUrl: String?) -> Unit = { _, _, _ -> },
     private val isAdBlockEnabled: () -> Boolean,
     private val isPopupBlockEnabled: () -> Boolean
 ) {
     private val views = mutableMapOf<String, WebView>()
     private val lastRequestedUrls = mutableMapOf<String, String>()
     private val justLoadedOnCreate = mutableMapOf<String, String>()
+    private val backgroundTabIds = mutableSetOf<String>()
     private var cachedBrowserUa: String? = null
     private var cookiePolicyInitialized = false
 
@@ -54,7 +58,8 @@ class WebViewPool(
         tabId: String,
         isIncognito: Boolean,
         isDesktopMode: Boolean,
-        initialUrl: String
+        initialUrl: String,
+        deferLoad: Boolean = false
     ): WebView {
         views[tabId]?.let { return it }
 
@@ -86,7 +91,7 @@ class WebViewPool(
                 displayZoomControls = false
                 useWideViewPort = true
                 loadWithOverviewMode = true
-                mediaPlaybackRequiresUserGesture = false
+                mediaPlaybackRequiresUserGesture = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 setGeolocationEnabled(false)
                 savePassword = false
@@ -142,6 +147,36 @@ class WebViewPool(
             setDownloadListener(DownloadListener { dlUrl, _, contentDisposition, mimeType, _ ->
                 onDownloadTriggered(dlUrl, contentDisposition, mimeType)
             })
+
+            setOnLongClickListener { view ->
+                val wv = view as? WebView ?: return@setOnLongClickListener false
+                val hit = wv.hitTestResult
+                val type = hit.type
+                if (type == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
+                    type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
+                ) {
+                    val handler = Handler(Looper.getMainLooper()) { msg ->
+                        val data = msg.data
+                        val href = data.getString("url").orEmpty().ifBlank { hit.extra.orEmpty() }
+                        val title = data.getString("title").orEmpty().trim()
+                        val imgSrc = data.getString("src")?.takeIf { it.isNotBlank() }
+                        if (href.startsWith("http://", true) || href.startsWith("https://", true)) {
+                            onLinkLongPressed(href, title, imgSrc)
+                        }
+                        true
+                    }
+                    val msg = handler.obtainMessage()
+                    wv.requestFocusNodeHref(msg)
+                    return@setOnLongClickListener true
+                } else if (type == WebView.HitTestResult.IMAGE_TYPE) {
+                    val imgUrl = hit.extra.orEmpty()
+                    if (imgUrl.startsWith("http://", true) || imgUrl.startsWith("https://", true)) {
+                        onLinkLongPressed(imgUrl, "", imgUrl)
+                        return@setOnLongClickListener true
+                    }
+                }
+                false
+            }
 
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
@@ -256,10 +291,40 @@ class WebViewPool(
                         view?.canGoForward() ?: false,
                         true
                     )
+                    if (view != null && !view.isAttachedToWindow && backgroundTabIds.contains(tabId)) {
+                        pauseWebViewMedia(view)
+                        view.onPause()
+                    }
+                }
+
+                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                    super.doUpdateVisitedHistory(view, url, isReload)
+                    val currentUrl = url ?: return
+                    if (currentUrl == BrowserViewModel.HOME_URL || currentUrl.startsWith("about:")) return
+                    currentPageUrl.set(currentUrl)
+                    currentPageHost.set(AdBlocker.extractHostLower(currentUrl).orEmpty())
+                    onPageState(
+                        tabId,
+                        currentUrl,
+                        view?.title,
+                        (view?.progress ?: 100) < 100,
+                        view?.progress ?: 100,
+                        view?.canGoBack() ?: false,
+                        view?.canGoForward() ?: false,
+                        !isReload
+                    )
                 }
             }
 
             webChromeClient = object : WebChromeClient() {
+                private var emptyPoster: Bitmap? = null
+
+                override fun getDefaultVideoPoster(): Bitmap {
+                    return emptyPoster ?: Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).also {
+                        emptyPoster = it
+                    }
+                }
+
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     val currentUrl = view?.url ?: return
                     if (newProgress >= 35 && lastCosmeticUrl.get() != currentUrl) {
@@ -336,7 +401,7 @@ class WebViewPool(
                 }
             }
 
-            if (initialUrl != BrowserViewModel.HOME_URL) {
+            if (!deferLoad && initialUrl != BrowserViewModel.HOME_URL) {
                 lastRequestedUrls[tabId] = initialUrl
                 justLoadedOnCreate[tabId] = initialUrl
                 loadUrl(initialUrl)
@@ -348,6 +413,53 @@ class WebViewPool(
     }
 
     fun get(tabId: String): WebView? = views[tabId]
+
+    fun ensureInitialLoad(tabId: String, url: String) {
+        if (url == BrowserViewModel.HOME_URL || url.isBlank()) return
+        val wv = views[tabId] ?: return
+        if (lastRequestedUrls.containsKey(tabId)) return
+        lastRequestedUrls[tabId] = url
+        justLoadedOnCreate[tabId] = url
+        wv.loadUrl(url)
+    }
+
+    fun pauseTab(tabId: String) {
+        val wv = views[tabId] ?: return
+        pauseWebViewMedia(wv)
+        wv.onPause()
+    }
+
+    fun resumeTab(tabId: String) {
+        backgroundTabIds.remove(tabId)
+        views[tabId]?.onResume()
+    }
+
+    fun pauseAll() {
+        views.values.forEach { wv ->
+            pauseWebViewMedia(wv)
+            wv.onPause()
+        }
+    }
+
+    fun preloadBackgroundTab(
+        context: android.content.Context,
+        tabId: String,
+        isIncognito: Boolean,
+        isDesktopMode: Boolean,
+        url: String
+    ) {
+        if (url == BrowserViewModel.HOME_URL || url.isBlank()) return
+        backgroundTabIds.add(tabId)
+        getOrCreate(
+            context = context,
+            tabId = tabId,
+            isIncognito = isIncognito,
+            isDesktopMode = isDesktopMode,
+            initialUrl = url,
+            deferLoad = false
+        )
+        justLoadedOnCreate.remove(tabId)
+    }
 
     fun loadUrlIfNeeded(tabId: String, url: String) {
         if (url == BrowserViewModel.HOME_URL) {
@@ -366,7 +478,12 @@ class WebViewPool(
     fun destroyTab(tabId: String, isIncognito: Boolean) {
         lastRequestedUrls.remove(tabId)
         justLoadedOnCreate.remove(tabId)
+        backgroundTabIds.remove(tabId)
         val webView = views.remove(tabId) ?: return
+        pauseWebViewMedia(webView)
+        webView.onPause()
+        webView.stopLoading()
+        (webView.parent as? android.view.ViewGroup)?.removeView(webView)
         if (isIncognito) {
             webView.clearHistory()
             webView.clearCache(true)
@@ -374,17 +491,31 @@ class WebViewPool(
             CookieManager.getInstance().removeSessionCookies(null)
             WebStorage.getInstance().deleteAllData()
         }
-        webView.stopLoading()
+        webView.removeAllViews()
         webView.destroy()
     }
 
     fun destroyAll() {
         lastRequestedUrls.clear()
         justLoadedOnCreate.clear()
+        backgroundTabIds.clear()
         views.values.forEach { wv ->
+            pauseWebViewMedia(wv)
+            wv.onPause()
             wv.stopLoading()
+            (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+            wv.removeAllViews()
             wv.destroy()
         }
         views.clear()
+    }
+
+    private fun pauseWebViewMedia(webView: WebView) {
+        runCatching {
+            webView.evaluateJavascript(
+                "(function(){try{document.querySelectorAll('video,audio').forEach(function(m){m.pause();});}catch(e){}})();",
+                null
+            )
+        }
     }
 }

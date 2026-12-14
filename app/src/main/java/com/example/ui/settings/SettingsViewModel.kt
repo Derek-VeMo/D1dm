@@ -3,6 +3,8 @@ package com.example.ui.settings
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.core.storage.StorageCleanupManager
+import com.example.core.storage.StorageCleanupReport
 import com.example.data.repository.SettingsRepository
 import com.example.domain.model.AppSettings
 import com.example.domain.model.AppUpdateInfo
@@ -10,14 +12,17 @@ import com.example.domain.model.AppUpdateState
 import com.example.domain.model.SearchEngineOption
 import com.example.domain.model.ThemeMode
 import com.example.engine.update.AppUpdateManager
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 class SettingsViewModel(
     private val settingsRepository: SettingsRepository,
-    private val appUpdateManager: AppUpdateManager? = null
+    private val appUpdateManager: AppUpdateManager? = null,
+    private val storageCleanupManager: StorageCleanupManager? = null
 ) : ViewModel() {
 
     val settings: StateFlow<AppSettings> = settingsRepository.settings.stateIn(
@@ -27,6 +32,24 @@ class SettingsViewModel(
     )
 
     val updateState: StateFlow<AppUpdateState>? = appUpdateManager?.state
+    val cleanupReport: StateFlow<StorageCleanupReport?>? = storageCleanupManager?.lastReport
+
+    private val _isCleaningStorage = MutableStateFlow(false)
+    val isCleaningStorage: StateFlow<Boolean> = _isCleaningStorage.asStateFlow()
+
+    fun cleanStorageNow() {
+        val manager = storageCleanupManager ?: return
+        if (_isCleaningStorage.value) return
+        viewModelScope.launch {
+            _isCleaningStorage.value = true
+            runCatching {
+                val keepUpdateApk = appUpdateManager?.state?.value is AppUpdateState.Downloading ||
+                    appUpdateManager?.state?.value is AppUpdateState.ReadyToInstall
+                manager.runManualCleanup(includeUpdateApks = !keepUpdateApk)
+            }
+            _isCleaningStorage.value = false
+        }
+    }
 
     fun checkForUpdatesManual() {
         appUpdateManager?.checkForUpdates(manual = true)
@@ -75,12 +98,17 @@ class SettingsViewModel(
     companion object {
         fun factory(
             settingsRepository: SettingsRepository,
-            appUpdateManager: AppUpdateManager? = null
+            appUpdateManager: AppUpdateManager? = null,
+            storageCleanupManager: StorageCleanupManager? = null
         ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                    return SettingsViewModel(settingsRepository, appUpdateManager) as T
+                    return SettingsViewModel(
+                        settingsRepository = settingsRepository,
+                        appUpdateManager = appUpdateManager,
+                        storageCleanupManager = storageCleanupManager
+                    ) as T
                 }
             }
     }

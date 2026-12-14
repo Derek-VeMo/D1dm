@@ -7,6 +7,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.example.BuildConfig
+import com.example.core.storage.StorageCleanupManager
 import com.example.domain.model.AppUpdateInfo
 import com.example.domain.model.AppUpdateState
 import kotlinx.coroutines.CoroutineScope
@@ -36,7 +37,8 @@ import java.io.FileOutputStream
 
 class AppUpdateManager(
     private val context: Context,
-    private val okHttpClient: OkHttpClient
+    private val okHttpClient: OkHttpClient,
+    private val storageCleanupManager: StorageCleanupManager? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -53,12 +55,17 @@ class AppUpdateManager(
         get() = File(context.cacheDir, "updates")
 
     fun cleanupOldApks() {
-        if (_state.value is AppUpdateState.Downloading || _state.value is AppUpdateState.ReadyToInstall) {
-            return
-        }
+        val keepPendingUpdate = _state.value is AppUpdateState.Downloading ||
+            _state.value is AppUpdateState.ReadyToInstall
         scope.launch {
-            runCatching {
-                updatesDir.listFiles()?.forEach { it.delete() }
+            if (storageCleanupManager != null) {
+                runCatching {
+                    storageCleanupManager.runStartupMaintenance(keepActiveUpdateApk = keepPendingUpdate)
+                }
+            } else if (!keepPendingUpdate) {
+                runCatching {
+                    updatesDir.listFiles()?.forEach { it.delete() }
+                }
             }
         }
     }
@@ -87,6 +94,8 @@ class AppUpdateManager(
                     if (isUpdateNewer(remote)) {
                         _state.value = AppUpdateState.Available(info = remote, showDialog = true)
                     } else {
+                        // Already on latest version — ensure no stale update APKs remain on disk
+                        cleanupOldApks()
                         _state.value = if (manual) {
                             AppUpdateState.UpToDate(
                                 currentVersionName = BuildConfig.VERSION_NAME,
@@ -254,9 +263,11 @@ class AppUpdateManager(
 
     private fun downloadApkFile(info: AppUpdateInfo): File {
         updatesDir.mkdirs()
+        // Remove any previous or duplicate update APKs/temp packages before downloading
+        updatesDir.listFiles()?.forEach { it.deleteRecursively() }
+        context.externalCacheDir?.let { File(it, "updates") }?.listFiles()?.forEach { it.deleteRecursively() }
         val tmpFile = File(updatesDir, "d1dm-update.apk.tmp")
         val targetFile = File(updatesDir, "d1dm-update.apk")
-        tmpFile.delete()
 
         val request = Request.Builder()
             .url(info.apkUrl)

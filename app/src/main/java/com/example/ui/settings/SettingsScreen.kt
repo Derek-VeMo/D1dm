@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
@@ -45,12 +46,14 @@ import com.example.BuildConfig
 import com.example.domain.model.AppUpdateState
 import com.example.domain.model.SearchEngineOption
 import com.example.domain.model.ThemeMode
+import com.example.ui.components.Formatters
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     viewModel: SettingsViewModel,
+    onNavigateToPasswords: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -60,6 +63,13 @@ fun SettingsScreen(
     } else {
         AppUpdateState.Idle
     }
+    val cleanupReportFlow = viewModel.cleanupReport
+    val cleanupReport = if (cleanupReportFlow != null) {
+        cleanupReportFlow.collectAsStateWithLifecycle().value
+    } else {
+        null
+    }
+    val isCleaningStorage by viewModel.isCleaningStorage.collectAsStateWithLifecycle()
     val speedOptions = listOf(0, 256, 512, 1024, 2048, 5120)
 
     LazyColumn(
@@ -171,6 +181,25 @@ fun SettingsScreen(
                             Text("Buscar actualizaciones")
                         }
                     }
+                }
+            }
+        }
+
+        // Gestor de Contraseñas
+        item {
+            SettingsGroupCard(title = "Gestor de Contraseñas", icon = Icons.Default.Lock) {
+                Text(
+                    text = "Guarda contraseñas y credenciales de forma local y segura, sin depender del gestor de Google.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Button(
+                    onClick = onNavigateToPasswords,
+                    modifier = Modifier.testTag("settings_open_passwords_button")
+                ) {
+                    Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Abrir Gestor de Contraseñas")
                 }
             }
         }
@@ -356,19 +385,58 @@ fun SettingsScreen(
             }
         }
 
-        // Almacenamiento
+        // Almacenamiento y limpieza automática
         item {
             SettingsGroupCard(title = "Almacenamiento (Scoped Storage)", icon = Icons.Default.Folder) {
                 Text(
-                    text = "Los archivos completados se organizan automáticamente por tipo en:",
+                    text = "Los archivos completados se organizan automáticamente sin duplicados internos en:",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = "Descargas/D1dm/\n  • Video\n  • Audio\n  • Imágenes\n  • Documentos\n  • Comprimidos\n  • Otros",
+                    text = "• Películas/D1dm (Videos)\n• Música/D1dm (Audio)\n• Imágenes/D1dm (Imágenes)\n• Descargas/D1dm/ (Documentos, Comprimidos y Otros)",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary
                 )
+
+                HorizontalDivider()
+
+                Text(
+                    text = "Limpieza automática tras cada actualización: elimina instaladores APK antiguos, fragmentos temporales y archivos duplicados.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                cleanupReport?.let { report ->
+                    val statusMsg = if (report.deletedFilesCount > 0) {
+                        val freedLabel = Formatters.formatBytes(report.freedBytes)
+                        val dupText = if (report.duplicatesRemovedCount > 0) {
+                            " (${report.duplicatesRemovedCount} duplicados)"
+                        } else ""
+                        "Última limpieza: $freedLabel liberados • ${report.deletedFilesCount} archivos eliminados$dupText"
+                    } else {
+                        "Sin residuos ni archivos duplicados acumulados."
+                    }
+                    Text(
+                        text = statusMsg,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = viewModel::cleanStorageNow,
+                    enabled = !isCleaningStorage,
+                    modifier = Modifier.testTag("settings_clean_storage_button")
+                ) {
+                    if (isCleaningStorage) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Limpiando...")
+                    } else {
+                        Text("Limpiar residuos y duplicados")
+                    }
+                }
             }
             Spacer(Modifier.height(16.dp))
         }

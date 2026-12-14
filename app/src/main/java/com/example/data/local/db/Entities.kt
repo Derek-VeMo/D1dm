@@ -10,6 +10,7 @@ import com.example.domain.model.DownloadStatus
 import com.example.domain.model.DownloadTask
 import com.example.domain.model.DownloadType
 import com.example.domain.model.HistoryItem
+import com.example.domain.model.PasswordItem
 import com.example.domain.model.SegmentStatus
 import com.example.domain.model.StreamFormat
 
@@ -160,3 +161,36 @@ data class TabEntity(
     val position: Int,
     val updatedAt: Long
 )
+
+@Entity(tableName = "passwords")
+data class PasswordEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val siteName: String,
+    val url: String,
+    val username: String,
+    val password: String,
+    val notes: String,
+    val updatedAt: Long
+) {
+    fun toDomain(): PasswordItem = PasswordItem(
+        id = id,
+        siteName = siteName,
+        url = url,
+        username = username,
+        password = password,
+        notes = notes,
+        updatedAt = updatedAt
+    )
+
+    companion object {
+        fun fromDomain(item: PasswordItem): PasswordEntity = PasswordEntity(
+            id = item.id,
+            siteName = item.siteName,
+            url = item.url,
+            username = item.username,
+            password = item.password,
+            notes = item.notes,
+            updatedAt = item.updatedAt
+        )
+    }
+}

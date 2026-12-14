@@ -86,7 +86,7 @@ fun NewDownloadDialog(
                 OutlinedTextField(
                     value = url,
                     onValueChange = { url = it },
-                    label = { Text("URL del archivo o stream") },
+                    label = { Text("URL de archivo, stream o YouTube") },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()

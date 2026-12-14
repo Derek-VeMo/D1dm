@@ -11,14 +11,16 @@ import androidx.room.RoomDatabase
         SegmentEntity::class,
         BookmarkEntity::class,
         HistoryEntity::class,
-        TabEntity::class
+        TabEntity::class,
+        PasswordEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class D1dmDatabase : RoomDatabase() {
     abstract fun downloadDao(): DownloadDao
     abstract fun browserDao(): BrowserDao
+    abstract fun passwordDao(): PasswordDao
 
     companion object {
         fun create(context: Context): D1dmDatabase =

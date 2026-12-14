@@ -20,7 +20,9 @@ import com.example.engine.browser.AdBlocker
 import com.example.engine.browser.MediaSniffer
 import com.example.engine.download.SegmentedDownloader
 import com.example.engine.media.HlsDashDownloader
+import com.example.engine.media.YouTubeExtractor
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -67,7 +69,8 @@ class BrowserViewModel(
     val adBlocker: AdBlocker,
     val mediaSniffer: MediaSniffer,
     private val hlsDashDownloader: HlsDashDownloader,
-    private val segmentedDownloader: SegmentedDownloader
+    private val segmentedDownloader: SegmentedDownloader,
+    private val youTubeExtractor: YouTubeExtractor? = null
 ) : ViewModel() {
 
     private val _tabs = MutableStateFlow<List<BrowserTab>>(emptyList())
@@ -82,6 +85,18 @@ class BrowserViewModel(
     private val _probingUrl = MutableStateFlow<String?>(null)
     private val _navigationRequests = MutableStateFlow<Pair<String, String>?>(null)
     val navigationRequests: StateFlow<Pair<String, String>?> = _navigationRequests
+
+    private val _backgroundLoadRequests = MutableStateFlow<BrowserTab?>(null)
+    val backgroundLoadRequests: StateFlow<BrowserTab?> = _backgroundLoadRequests
+
+    private val _linkContext = MutableStateFlow<LinkContextTarget?>(null)
+    val linkContext: StateFlow<LinkContextTarget?> = _linkContext
+
+    private val _previewUrl = MutableStateFlow<String?>(null)
+    val previewUrl: StateFlow<String?> = _previewUrl
+
+    private val lastExtractedYouTubeByTab = mutableMapOf<String, String>()
+    private val ytExtractJobsByTab = mutableMapOf<String, Job>()
 
     @Volatile
     var adBlockEnabledFlag: Boolean = true
@@ -191,13 +206,62 @@ class BrowserViewModel(
         persistNormalTabs()
         if (initialUrl != HOME_URL) {
             _navigationRequests.value = newTab.id to initialUrl
+            maybeExtractYouTube(newTab.id, initialUrl)
         }
+    }
+
+    fun createBackgroundTab(url: String, isIncognito: Boolean = false) {
+        if (url.isBlank() || url == HOME_URL) return
+        val newTab = BrowserTab(
+            id = UUID.randomUUID().toString(),
+            title = url.substringAfter("://").substringBefore('/').ifBlank { "Pestaña" },
+            url = url,
+            isIncognito = isIncognito,
+            isLoading = true
+        )
+        val activeIndex = _tabs.value.indexOfFirst { it.id == _activeTabId.value }
+        _tabs.update { list ->
+            if (activeIndex >= 0 && activeIndex < list.size) {
+                list.toMutableList().apply { add(activeIndex + 1, newTab) }
+            } else {
+                list + newTab
+            }
+        }
+        persistNormalTabs()
+        _backgroundLoadRequests.value = newTab
+    }
+
+    fun consumeBackgroundLoadRequest() {
+        _backgroundLoadRequests.value = null
+    }
+
+    fun onLinkLongPressed(linkUrl: String, linkText: String, imageUrl: String?) {
+        _linkContext.value = LinkContextTarget(
+            linkUrl = linkUrl,
+            linkText = linkText,
+            imageUrl = imageUrl
+        )
+    }
+
+    fun dismissLinkContext() {
+        _linkContext.value = null
+    }
+
+    fun openPagePreview(url: String) {
+        if (url.isNotBlank()) {
+            _previewUrl.value = url
+        }
+    }
+
+    fun dismissPagePreview() {
+        _previewUrl.value = null
     }
 
     fun selectTab(tabId: String) {
         val target = _tabs.value.firstOrNull { it.id == tabId } ?: return
         _activeTabId.value = tabId
         _addressInput.value = if (target.url == HOME_URL) "" else target.url
+        maybeExtractYouTube(tabId, target.url)
     }
 
     fun closeTab(tabId: String, onWebViewCleanup: (String, Boolean) -> Unit = { _, _ -> }) {
@@ -243,6 +307,7 @@ class BrowserViewModel(
 
     fun navigateTabTo(tabId: String, url: String) {
         mediaSniffer.clearTab(tabId)
+        lastExtractedYouTubeByTab.remove(tabId)
         _tabs.update { list ->
             list.map {
                 if (it.id == tabId) it.copy(url = url, isLoading = url != HOME_URL) else it
@@ -254,6 +319,7 @@ class BrowserViewModel(
         persistNormalTabs()
         if (url != HOME_URL) {
             _navigationRequests.value = tabId to url
+            maybeExtractYouTube(tabId, url)
         }
     }
 
@@ -314,11 +380,35 @@ class BrowserViewModel(
         if (_activeTabId.value == tabId && url != HOME_URL && tab.url != url && _addressInput.value != url) {
             _addressInput.value = url
         }
+        if (url != HOME_URL) {
+            maybeExtractYouTube(tabId, url)
+        }
         if (recordHistoryOnFinish && !tab.isIncognito && url != HOME_URL) {
             viewModelScope.launch {
                 browserRepository.recordHistory(cleanTitle, url)
             }
             persistNormalTabs()
+        }
+    }
+
+    private fun maybeExtractYouTube(tabId: String, url: String) {
+        val extractor = youTubeExtractor ?: return
+        val videoId = YouTubeExtractor.extractVideoId(url)
+        if (videoId == null) {
+            if (lastExtractedYouTubeByTab.remove(tabId) != null) {
+                mediaSniffer.clearTab(tabId)
+            }
+            return
+        }
+        if (lastExtractedYouTubeByTab[tabId] == videoId) return
+        lastExtractedYouTubeByTab[tabId] = videoId
+        ytExtractJobsByTab[tabId]?.cancel()
+        ytExtractJobsByTab[tabId] = viewModelScope.launch {
+            mediaSniffer.clearTab(tabId)
+            val candidate = extractor.extractCandidate(pageUrl = url, tabId = tabId)
+            if (candidate != null && lastExtractedYouTubeByTab[tabId] == videoId) {
+                mediaSniffer.registerExtractedCandidate(tabId, candidate)
+            }
         }
     }
 
@@ -331,6 +421,16 @@ class BrowserViewModel(
             } else {
                 browserRepository.addBookmark(tab.title, tab.url)
             }
+        }
+    }
+
+    fun addReadingListBookmark(title: String, url: String) {
+        if (url.isBlank() || url == HOME_URL) return
+        val cleanTitle = title.trim().ifBlank {
+            url.substringAfter("://").substringBefore('/').ifBlank { url }
+        }
+        viewModelScope.launch {
+            browserRepository.addBookmark(cleanTitle, url)
         }
     }
 
@@ -487,29 +587,50 @@ class BrowserViewModel(
     fun enqueueDetectedMedia(candidate: MediaCandidate, chosenVariant: StreamVariant? = null) {
         viewModelScope.launch {
             val settings = settingsRepository.settings.first()
-            val targetUrl = candidate.url
+            val resolvedVariant = chosenVariant ?: candidate.variants.firstOrNull()
+            val resolvedFormat = resolvedVariant?.formatOverride ?: candidate.format
+            val targetUrl = when {
+                resolvedVariant != null && (resolvedFormat == StreamFormat.DIRECT || resolvedFormat == StreamFormat.DUAL_MP4 || resolvedFormat == StreamFormat.HLS && resolvedVariant.url.contains(".m3u8", true)) -> resolvedVariant.url
+                else -> candidate.url
+            }
+
+            val mergedExtra = candidate.headers + (resolvedVariant?.headers.orEmpty())
             val extraHeaders = withContext(Dispatchers.IO) {
                 CookieBridge.buildHeadersMap(
                     url = targetUrl,
                     referer = candidate.sourcePageUrl,
-                    extraHeaders = candidate.headers
+                    extraHeaders = mergedExtra
                 ).toMutableMap()
             }
 
-            if (chosenVariant != null && candidate.format != StreamFormat.DIRECT) {
-                // Keep master manifest URL so separate audio tracks remain accessible alongside selected variant
-                extraHeaders[HlsDashDownloader.HEADER_VARIANT_ID] = chosenVariant.url
+            if (resolvedVariant != null) {
+                if (resolvedFormat == StreamFormat.DUAL_MP4 && !resolvedVariant.audioUrl.isNullOrBlank()) {
+                    extraHeaders[HlsDashDownloader.HEADER_AUDIO_URL] = resolvedVariant.audioUrl
+                } else if (resolvedFormat == StreamFormat.HLS || resolvedFormat == StreamFormat.DASH) {
+                    extraHeaders[HlsDashDownloader.HEADER_VARIANT_ID] = resolvedVariant.url
+                }
+            }
+
+            val resolvedMime = resolvedVariant?.mimeType ?: candidate.mimeType
+            val baseName = candidate.title.substringBeforeLast('.', candidate.title)
+            val suggestedFileName = when {
+                resolvedVariant?.isAudioOnly == true -> {
+                    val audioExt = FileTypeClassifier.extensionFromMime(resolvedMime) ?: "m4a"
+                    "$baseName.$audioExt"
+                }
+                resolvedFormat != StreamFormat.DIRECT -> "$baseName.mp4"
+                else -> candidate.title
             }
 
             downloadRepository.enqueueDownload(
                 url = targetUrl,
-                suggestedFileName = candidate.title,
-                mimeType = candidate.mimeType,
+                suggestedFileName = suggestedFileName,
+                mimeType = resolvedMime,
                 connectionsCount = settings.maxConnections,
                 wifiOnly = settings.wifiOnlyDefault,
                 speedLimitKBps = settings.speedLimitKBps,
                 headers = extraHeaders,
-                streamFormatOverride = candidate.format
+                streamFormatOverride = resolvedFormat
             )
         }
     }
@@ -558,7 +679,8 @@ class BrowserViewModel(
             adBlocker: AdBlocker,
             mediaSniffer: MediaSniffer,
             hlsDashDownloader: HlsDashDownloader,
-            segmentedDownloader: SegmentedDownloader
+            segmentedDownloader: SegmentedDownloader,
+            youTubeExtractor: YouTubeExtractor? = null
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -569,7 +691,8 @@ class BrowserViewModel(
                     adBlocker = adBlocker,
                     mediaSniffer = mediaSniffer,
                     hlsDashDownloader = hlsDashDownloader,
-                    segmentedDownloader = segmentedDownloader
+                    segmentedDownloader = segmentedDownloader,
+                    youTubeExtractor = youTubeExtractor
                 ) as T
             }
         }

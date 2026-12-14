@@ -3,7 +3,9 @@ package com.example.ui.downloads
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -67,10 +69,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.core.storage.FileTypeClassifier
 import com.example.domain.model.DownloadStatus
 import com.example.domain.model.DownloadTask
 import com.example.domain.model.DownloadType
 import com.example.domain.model.StreamFormat
+import com.example.ui.browser.MediaDetectorSheet
 import com.example.ui.components.Formatters
 
 @Composable
@@ -95,6 +99,25 @@ fun DownloadsScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasNotifPermission = granted
+    }
+
+    var activePlayerTask by remember { mutableStateOf<DownloadTask?>(null) }
+
+    val openExternally: (DownloadTask) -> Unit = { task ->
+        val uri = task.outputUri
+        if (uri != null) {
+            runCatching {
+                context.startActivity(
+                    viewModel.storageManager.buildOpenIntent(uri, task.mimeType, task.fileName)
+                )
+            }.onFailure {
+                Toast.makeText(
+                    context,
+                    "No se encontró una app externa para abrir ${task.fileName}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
     }
 
     Box(modifier = modifier.fillMaxSize()) {
@@ -132,6 +155,59 @@ fun DownloadsScreen(
                         modifier = Modifier.testTag("clear_finished_downloads_button")
                     ) {
                         Text("Limpiar")
+                    }
+                }
+            }
+
+            if (state.isExtractingYouTube) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        androidx.compose.material3.CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Text(
+                            text = "Obteniendo calidades de video y audio de YouTube...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                }
+            }
+
+            state.youtubeErrorMessage?.let { ytErr ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = ytErr,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = viewModel::dismissYouTubePrompt) {
+                            Text("Cerrar")
+                        }
                     }
                 }
             }
@@ -228,22 +304,25 @@ fun DownloadsScreen(
                             onPause = { viewModel.pauseDownload(task.id) },
                             onResume = { viewModel.resumeDownload(task.id) },
                             onOpen = {
-                                val uri = task.outputUri ?: return@DownloadItemCard
-                                runCatching {
-                                    context.startActivity(
-                                        viewModel.storageManager.buildOpenIntent(uri, task.mimeType)
-                                    )
+                                if (task.outputUri == null) return@DownloadItemCard
+                                if (task.downloadType == DownloadType.VIDEO || task.downloadType == DownloadType.AUDIO) {
+                                    activePlayerTask = task
+                                } else {
+                                    openExternally(task)
                                 }
                             },
                             onShare = {
                                 val uri = task.outputUri ?: return@DownloadItemCard
+                                val safeMime = FileTypeClassifier.normalizeMimeType(task.mimeType, task.fileName)
                                 runCatching {
                                     val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                        type = task.mimeType ?: "*/*"
-                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                        type = safeMime
+                                        putExtra(Intent.EXTRA_STREAM, Uri.parse(uri))
                                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                     }
                                     context.startActivity(Intent.createChooser(shareIntent, "Compartir ${task.fileName}"))
+                                }.onFailure {
+                                    Toast.makeText(context, "No se pudo compartir el archivo", Toast.LENGTH_SHORT).show()
                                 }
                             },
                             onDelete = { viewModel.deleteDownload(task.id) }
@@ -284,6 +363,31 @@ fun DownloadsScreen(
                     scheduledAtMillis = scheduledAt,
                     speedLimitKBps = speedLimit
                 )
+            }
+        )
+    }
+
+    state.youtubeCandidatePrompt?.let { ytCandidate ->
+        MediaDetectorSheet(
+            candidates = listOf(ytCandidate),
+            probingUrl = null,
+            onProbeCandidate = {},
+            onDownloadCandidate = { candidate, variant ->
+                viewModel.enqueueYouTubeVariant(candidate, variant)
+            },
+            onClearAll = viewModel::dismissYouTubePrompt,
+            onClearShortOrGifs = {},
+            onDismiss = viewModel::dismissYouTubePrompt
+        )
+    }
+
+    activePlayerTask?.let { playerTask ->
+        MediaPlayerDialog(
+            task = playerTask,
+            onDismiss = { activePlayerTask = null },
+            onOpenExternal = {
+                activePlayerTask = null
+                openExternally(playerTask)
             }
         )
     }
@@ -578,6 +682,7 @@ private fun DownloadItemCard(
                     val techBadge = when (task.streamFormat) {
                         StreamFormat.HLS -> "HLS"
                         StreamFormat.DASH -> "DASH"
+                        StreamFormat.DUAL_MP4 -> "HD+Audio"
                         StreamFormat.DIRECT -> "${task.connectionsCount} con."
                     }
                     Text(

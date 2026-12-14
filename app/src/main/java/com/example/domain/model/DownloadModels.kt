@@ -37,7 +37,8 @@ enum class DownloadType(val folderName: String, val displayLabel: String) {
 enum class StreamFormat {
     DIRECT,
     HLS,
-    DASH
+    DASH,
+    DUAL_MP4
 }
 
 data class DownloadSegment(

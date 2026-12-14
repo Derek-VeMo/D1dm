@@ -91,6 +91,16 @@ data class HistoryItem(
     val visitedAt: Long = System.currentTimeMillis()
 )
 
+data class PasswordItem(
+    val id: Long = 0,
+    val siteName: String,
+    val url: String,
+    val username: String,
+    val password: String,
+    val notes: String = "",
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
 data class StreamVariant(
     val label: String,
     val url: String,
@@ -99,7 +109,11 @@ data class StreamVariant(
     val height: Int = 0,
     val codecs: String? = null,
     val isAudioOnly: Boolean = false,
-    val audioUrl: String? = null
+    val audioUrl: String? = null,
+    val sizeBytes: Long = -1L,
+    val formatOverride: StreamFormat? = null,
+    val mimeType: String? = null,
+    val headers: Map<String, String> = emptyMap()
 )
 
 data class MediaCandidate(
@@ -117,6 +131,7 @@ data class MediaCandidate(
     val height: Int = 0,
     val isPlaying: Boolean = false,
     val isShortOrGif: Boolean = false,
+    val author: String = "",
     val detectedAt: Long = System.currentTimeMillis()
 ) {
     val qualityBadge: String?

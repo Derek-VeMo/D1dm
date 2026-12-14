@@ -220,6 +220,7 @@ object Media3Mp4Remuxer {
 
     private class TrackCollector(
         val isVideo: Boolean,
+        private val allowDiscontinuityShift: Boolean,
         private val fileIndexProvider: () -> Int,
         private val onDiscontinuityPtsShift: (fileIdx: Int, rawPtsUs: Long, prevMaxPtsUs: Long) -> Long
     ) : TrackOutput {
@@ -285,7 +286,8 @@ object Media3Mp4Remuxer {
             // Handle explicit discontinuity runs and silent PTS resets (e.g. broken HLS encoders
             // resetting PTS to 0 at segment boundaries) without disturbing B-frame reordering (< 2s).
             var pts = timeUs + runBaseOffsetUs + localResetOffsetUs
-            if (maxRawOrAdjustedPtsUs != C.TIME_UNSET &&
+            if (allowDiscontinuityShift &&
+                maxRawOrAdjustedPtsUs != C.TIME_UNSET &&
                 curFileIdx != switchedEpochFileIdx &&
                 (pts < maxRawOrAdjustedPtsUs - 2_000_000L || pts > maxRawOrAdjustedPtsUs + 30_000_000L)
             ) {
@@ -332,9 +334,12 @@ object Media3Mp4Remuxer {
         private var intraRunShiftFileIdx = -1
         private var intraRunShiftUs = 0L
 
+        private val allowDiscontinuityShift = isTs || runs.size > 1 || runs.any { it.size > 1 }
+
         private val videoCollector = if (acceptVideo) {
             TrackCollector(
                 isVideo = true,
+                allowDiscontinuityShift = allowDiscontinuityShift,
                 fileIndexProvider = { reader?.currentFileIndex() ?: 0 },
                 onDiscontinuityPtsShift = ::computeIntraRunShift
             )
@@ -343,6 +348,7 @@ object Media3Mp4Remuxer {
         private val audioCollector = if (acceptAudio) {
             TrackCollector(
                 isVideo = false,
+                allowDiscontinuityShift = allowDiscontinuityShift,
                 fileIndexProvider = { reader?.currentFileIndex() ?: 0 },
                 onDiscontinuityPtsShift = ::computeIntraRunShift
             )
@@ -588,7 +594,9 @@ object Media3Mp4Remuxer {
             MimeTypes.VIDEO_H264 -> fmt.initializationData.size >= 2 &&
                 fmt.initializationData[0].isNotEmpty() &&
                 fmt.initializationData[1].isNotEmpty()
-            MimeTypes.VIDEO_H265 -> fmt.initializationData.isNotEmpty() &&
+            MimeTypes.VIDEO_H265,
+            MimeTypes.VIDEO_VP9,
+            MimeTypes.VIDEO_AV1 -> fmt.initializationData.isNotEmpty() &&
                 fmt.initializationData[0].isNotEmpty()
             else -> true
         }
@@ -612,15 +620,15 @@ object Media3Mp4Remuxer {
         var muxer: Mp4Muxer? = null
         var succeeded = false
         try {
-            // Pump initial packets until we discover formats and have >= 1 verified sample for each present track.
+            // Pump initial packets until we discover formats and have >= 16 video samples (covering first B-frame GOP)
             var safetySteps = 0
             while (!primarySource.isEof &&
-                (primarySource.videoQueue.isEmpty() || (separateAudioSource == null && primarySource.audioQueue.isEmpty())) &&
+                (primarySource.videoQueue.size < 16 || (separateAudioSource == null && primarySource.audioQueue.isEmpty())) &&
                 safetySteps < 2000
             ) {
                 if (!primarySource.pumpStep()) break
                 safetySteps++
-                if (primarySource.videoQueue.size >= 8 && (separateAudioSource != null || primarySource.audioQueue.isNotEmpty())) {
+                if (primarySource.videoQueue.size >= 16 && (separateAudioSource != null || primarySource.audioQueue.isNotEmpty())) {
                     break
                 }
             }
@@ -641,13 +649,13 @@ object Media3Mp4Remuxer {
             if (aFmt != null && !isSupportedAudioFormat(aFmt)) return false
             if (vFmt == null && aFmt == null) return false
 
-            val firstVideoPts = primarySource.videoQueue.firstOrNull()?.ptsUs
-            // Align leading audio to first video keyframe if on the same clock
-            if (firstVideoPts != null && aFmt != null) {
+            val minVideoInitialPts = primarySource.videoQueue.minOfOrNull { it.ptsUs }
+            // Align leading audio to minimum initial video PTS if on the same clock
+            if (minVideoInitialPts != null && aFmt != null) {
                 val firstAudioPts = audioHolder.audioQueue.firstOrNull()?.ptsUs
-                if (firstAudioPts != null && abs(firstVideoPts - firstAudioPts) <= 5_000_000L) {
+                if (firstAudioPts != null && abs(minVideoInitialPts - firstAudioPts) <= 5_000_000L) {
                     while (audioHolder.audioQueue.isNotEmpty() &&
-                        audioHolder.audioQueue.first().ptsUs < firstVideoPts - 50_000L
+                        audioHolder.audioQueue.first().ptsUs < minVideoInitialPts - 50_000L
                     ) {
                         audioHolder.audioQueue.removeFirst()
                         if (audioHolder.audioQueue.isEmpty() && !audioHolder.isEof) {
@@ -658,11 +666,20 @@ object Media3Mp4Remuxer {
             }
 
             val updatedAudioFmt = if (audioHolder.audioQueue.isNotEmpty()) aFmt else null
-            val firstVideoPtsFinal = primarySource.videoQueue.firstOrNull()?.ptsUs
-            val firstAudioPtsFinal = audioHolder.audioQueue.firstOrNull()?.ptsUs
+            val minVideoPtsFinal = primarySource.videoQueue.minOfOrNull { it.ptsUs }
+            val minAudioPtsFinal = audioHolder.audioQueue.minOfOrNull { it.ptsUs }
 
-            val videoBasePtsUs = firstVideoPtsFinal ?: firstAudioPtsFinal ?: 0L
-            val audioBasePtsUs = firstAudioPtsFinal ?: firstVideoPtsFinal ?: 0L
+            val (videoBasePtsUs, audioBasePtsUs) = if (
+                minVideoPtsFinal != null &&
+                minAudioPtsFinal != null &&
+                abs(minVideoPtsFinal - minAudioPtsFinal) <= 5_000_000L
+            ) {
+                val sharedBase = minOf(minVideoPtsFinal, minAudioPtsFinal)
+                sharedBase to sharedBase
+            } else {
+                (minVideoPtsFinal ?: minAudioPtsFinal ?: 0L) to
+                    (minAudioPtsFinal ?: minVideoPtsFinal ?: 0L)
+            }
 
             outputFile.parentFile?.mkdirs()
             if (outputFile.exists()) outputFile.delete()
@@ -722,13 +739,20 @@ object Media3Mp4Remuxer {
                 }
             }
 
-            succeeded = writtenCount > 0
+            if (writtenCount <= 0) {
+                succeeded = false
+                return false
+            }
+
+            createdMuxer.close()
+            muxer = null
+            succeeded = outputFile.exists() && outputFile.length() > 0L
             return succeeded
         } catch (_: Exception) {
             succeeded = false
             return false
         } finally {
-            runCatching { muxer?.close() }.onFailure { succeeded = false }
+            runCatching { muxer?.close() }
             runCatching { primarySource.close() }
             runCatching { separateAudioSource?.close() }
             if (!succeeded && outputFile.exists()) {

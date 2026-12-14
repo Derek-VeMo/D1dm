@@ -9,9 +9,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Badge
@@ -54,6 +56,8 @@ import com.example.ui.components.AppUpdateBanner
 import com.example.ui.components.AppUpdateDialog
 import com.example.ui.downloads.DownloadsScreen
 import com.example.ui.downloads.DownloadsViewModel
+import com.example.ui.passwords.PasswordsScreen
+import com.example.ui.passwords.PasswordsViewModel
 import com.example.ui.settings.SettingsScreen
 import com.example.ui.settings.SettingsViewModel
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -65,6 +69,9 @@ object BrowserRoute
 
 @Serializable
 object DownloadsRoute
+
+@Serializable
+object PasswordsRoute
 
 @Serializable
 object SettingsRoute
@@ -91,20 +98,28 @@ fun D1dmAppRoot(container: AppContainer) {
             adBlocker = container.adBlocker,
             mediaSniffer = container.mediaSniffer,
             hlsDashDownloader = container.hlsDashDownloader,
-            segmentedDownloader = container.segmentedDownloader
+            segmentedDownloader = container.segmentedDownloader,
+            youTubeExtractor = container.youTubeExtractor
         )
     )
     val downloadsViewModel: DownloadsViewModel = viewModel(
         factory = DownloadsViewModel.factory(
             downloadRepository = container.downloadRepository,
             settingsRepository = container.settingsRepository,
-            storageManager = container.storageManager
+            storageManager = container.storageManager,
+            youTubeExtractor = container.youTubeExtractor
         )
     )
     val settingsViewModel: SettingsViewModel = viewModel(
         factory = SettingsViewModel.factory(
             settingsRepository = container.settingsRepository,
-            appUpdateManager = appUpdateManager
+            appUpdateManager = appUpdateManager,
+            storageCleanupManager = container.storageCleanupManager
+        )
+    )
+    val passwordsViewModel: PasswordsViewModel = viewModel(
+        factory = PasswordsViewModel.factory(
+            passwordRepository = container.passwordRepository
         )
     )
 
@@ -131,16 +146,6 @@ fun D1dmAppRoot(container: AppContainer) {
         }
     }
 
-    DisposableEffect(lifecycleOwner, appUpdateManager) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                appUpdateManager.onHostResumed()
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
     val webViewPool = remember(container) {
         WebViewPool(
             adBlocker = container.adBlocker,
@@ -165,9 +170,33 @@ fun D1dmAppRoot(container: AppContainer) {
             onOpenNewTab = { url, incognito ->
                 browserViewModel.createTab(isIncognito = incognito, initialUrl = url)
             },
+            onLinkLongPressed = { linkUrl, linkText, imageUrl ->
+                browserViewModel.onLinkLongPressed(linkUrl, linkText, imageUrl)
+            },
             isAdBlockEnabled = { browserViewModel.adBlockEnabledFlag },
             isPopupBlockEnabled = { browserViewModel.blockPopupsFlag }
         )
+    }
+
+    DisposableEffect(lifecycleOwner, appUpdateManager, webViewPool) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    appUpdateManager.onHostResumed()
+                    browserViewModel.uiState.value.activeTab?.let { active ->
+                        if (active.url != BrowserViewModel.HOME_URL) {
+                            webViewPool.resumeTab(active.id)
+                        }
+                    }
+                }
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    webViewPool.pauseAll()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     DisposableEffect(Unit) {
@@ -306,8 +335,14 @@ fun D1dmAppRoot(container: AppContainer) {
                         composable<DownloadsRoute> {
                             DownloadsScreen(viewModel = downloadsViewModel)
                         }
+                        composable<PasswordsRoute> {
+                            PasswordsScreen(viewModel = passwordsViewModel)
+                        }
                         composable<SettingsRoute> {
-                            SettingsScreen(viewModel = settingsViewModel)
+                            SettingsScreen(
+                                viewModel = settingsViewModel,
+                                onNavigateToPasswords = { navController.navigate(PasswordsRoute) }
+                            )
                         }
                     }
                 }

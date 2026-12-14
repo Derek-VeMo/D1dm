@@ -31,14 +31,17 @@ object CookieBridge {
         url: String,
         referer: String? = null,
         userAgent: String = DEFAULT_USER_AGENT,
-        extraHeaders: Map<String, String> = emptyMap()
+        extraHeaders: Map<String, String> = emptyMap(),
+        includeCookies: Boolean = !url.contains("googlevideo.com", ignoreCase = true)
     ): Map<String, String> {
         val map = linkedMapOf<String, String>()
         map["User-Agent"] = userAgent
         if (!referer.isNullOrBlank()) {
             map["Referer"] = referer
         }
-        getCookiesForUrl(url)?.let { map["Cookie"] = it }
+        if (includeCookies) {
+            getCookiesForUrl(url)?.let { map["Cookie"] = it }
+        }
         extraHeaders.forEach { (k, v) ->
             if (k.isNotBlank() && v.isNotBlank()) {
                 map[k] = v
@@ -71,6 +74,7 @@ object CookieBridge {
     fun Request.Builder.applyHeaders(headers: Map<String, String>): Request.Builder {
         var hasUserAgent = false
         headers.forEach { (key, value) ->
+            if (key.startsWith("X-D1dm-", ignoreCase = true)) return@forEach
             if (key.equals("User-Agent", ignoreCase = true)) hasUserAgent = true
             if (value.isNotBlank()) {
                 header(key, value)

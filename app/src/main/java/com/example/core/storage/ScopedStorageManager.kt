@@ -54,11 +54,11 @@ class ScopedStorageManager(private val context: Context) : DownloadStorage {
         mimeType: String,
         type: DownloadType
     ): String {
-        if (!sourceFile.exists()) {
-            throw IOException("El archivo temporal no existe: ${sourceFile.absolutePath}")
+        if (!sourceFile.exists() || sourceFile.length() <= 0L) {
+            throw IOException("El archivo temporal no existe o está vacío: ${sourceFile.absolutePath}")
         }
 
-        val safeMime = mimeType.ifBlank { "application/octet-stream" }
+        val safeMime = FileTypeClassifier.normalizeMimeType(mimeType, fileName)
 
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             saveViaMediaStore(sourceFile, fileName, safeMime, type)
@@ -74,32 +74,53 @@ class ScopedStorageManager(private val context: Context) : DownloadStorage {
         type: DownloadType
     ): String {
         val resolver = context.contentResolver
-        val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/D1dm/${type.folderName}"
-        val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-            put(MediaStore.Downloads.MIME_TYPE, mimeType)
-            put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
-            put(MediaStore.Downloads.IS_PENDING, 1)
+        val (collectionUri, relativePath) = when {
+            type == DownloadType.VIDEO && mimeType.startsWith("video/") ->
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "${Environment.DIRECTORY_MOVIES}/D1dm"
+            type == DownloadType.AUDIO && mimeType.startsWith("audio/") ->
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI to "${Environment.DIRECTORY_MUSIC}/D1dm"
+            type == DownloadType.IMAGE && mimeType.startsWith("image/") ->
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "${Environment.DIRECTORY_PICTURES}/D1dm"
+            else ->
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI to "${Environment.DIRECTORY_DOWNLOADS}/D1dm/${type.folderName}"
         }
 
-        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-            ?: return saveLegacyAppScoped(sourceFile, fileName, type)
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+            put(MediaStore.MediaColumns.SIZE, sourceFile.length())
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+
+        var uri = resolver.insert(collectionUri, values)
+        if (uri == null && collectionUri != MediaStore.Downloads.EXTERNAL_CONTENT_URI) {
+            val fallbackValues = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/D1dm/${type.folderName}")
+                put(MediaStore.Downloads.SIZE, sourceFile.length())
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, fallbackValues)
+        }
+        val targetUri = uri ?: return saveLegacyAppScoped(sourceFile, fileName, type)
 
         try {
-            resolver.openOutputStream(uri)?.use { out ->
+            resolver.openOutputStream(targetUri)?.use { out ->
                 FileInputStream(sourceFile).use { input ->
                     input.copyTo(out, bufferSize = 64 * 1024)
                 }
             } ?: throw IOException("No se pudo abrir el flujo de salida en MediaStore")
 
             val publishValues = ContentValues().apply {
-                put(MediaStore.Downloads.IS_PENDING, 0)
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
             }
-            resolver.update(uri, publishValues, null, null)
+            resolver.update(targetUri, publishValues, null, null)
             sourceFile.delete()
-            return uri.toString()
+            return targetUri.toString()
         } catch (e: Exception) {
-            runCatching { resolver.delete(uri, null, null) }
+            runCatching { resolver.delete(targetUri, null, null) }
             throw e
         }
     }
@@ -140,10 +161,11 @@ class ScopedStorageManager(private val context: Context) : DownloadStorage {
         }.getOrElse { Uri.fromFile(target).toString() }
     }
 
-    fun buildOpenIntent(outputUriString: String, mimeType: String): Intent {
+    fun buildOpenIntent(outputUriString: String, mimeType: String, fileName: String? = null): Intent {
         val uri = Uri.parse(outputUriString)
+        val safeMime = FileTypeClassifier.normalizeMimeType(mimeType, fileName)
         return Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, mimeType.ifBlank { "*/*" })
+            setDataAndType(uri, safeMime)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }

@@ -42,7 +42,8 @@ class MediaSniffer(
         "/emoji/",
         "1x1",
         "blank.mp4",
-        "spacer"
+        "spacer",
+        "googlevideo.com/videoplayback"
     )
 
     private val gifOrJunkHints = listOf(
@@ -67,6 +68,10 @@ class MediaSniffer(
             val filtered = current[tabId].orEmpty().filterNot { it.isShortOrGif }
             if (filtered.isEmpty()) current - tabId else current + (tabId to filtered)
         }
+    }
+
+    fun registerExtractedCandidate(tabId: String, candidate: MediaCandidate) {
+        upsertCandidate(tabId, candidate, hasPlaybackState = true)
     }
 
     fun inspectRequestUrl(
@@ -409,6 +414,19 @@ object JsBridgeScripts {
                 Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
                 if (!window.chrome) {
                     window.chrome = { runtime: {} };
+                }
+                if (window.MediaSource && typeof window.MediaSource.isTypeSupported === 'function' && !window.__d1dmCodecGuard) {
+                    window.__d1dmCodecGuard = true;
+                    var origIsSupported = window.MediaSource.isTypeSupported.bind(window.MediaSource);
+                    window.MediaSource.isTypeSupported = function(mime) {
+                        if (typeof mime === 'string') {
+                            var lower = mime.toLowerCase();
+                            if (lower.indexOf('av01') !== -1 || lower.indexOf('hev1') !== -1 || lower.indexOf('hvc1') !== -1) {
+                                return false;
+                            }
+                        }
+                        return origIsSupported(mime);
+                    };
                 }
             } catch (e) {}
         })();

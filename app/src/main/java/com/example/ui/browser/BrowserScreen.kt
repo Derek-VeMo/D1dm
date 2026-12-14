@@ -69,7 +69,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -81,6 +84,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -91,6 +95,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -102,6 +107,7 @@ import com.example.domain.model.BrowserTab
 import com.example.ui.downloads.NewDownloadDialog
 import com.example.ui.theme.GoldAccent
 import com.example.ui.theme.TurquoiseAccent
+import kotlinx.coroutines.launch
 
 @Composable
 fun BrowserScreen(
@@ -111,6 +117,14 @@ fun BrowserScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val navRequest by viewModel.navigationRequests.collectAsStateWithLifecycle()
+    val backgroundRequest by viewModel.backgroundLoadRequests.collectAsStateWithLifecycle()
+    val linkContext by viewModel.linkContext.collectAsStateWithLifecycle()
+    val previewUrl by viewModel.previewUrl.collectAsStateWithLifecycle()
+
+    val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
+    val snackbarHostState = remember { SnackbarHostState() }
+    val coroutineScope = rememberCoroutineScope()
 
     var showTabsSheet by remember { mutableStateOf(false) }
     var showBookmarksSheet by remember { mutableStateOf(false) }
@@ -123,6 +137,18 @@ fun BrowserScreen(
         val (tabId, url) = req
         webViewPool.loadUrlIfNeeded(tabId, url)
         viewModel.consumeNavigationRequest()
+    }
+
+    LaunchedEffect(backgroundRequest) {
+        val bgTab = backgroundRequest ?: return@LaunchedEffect
+        webViewPool.preloadBackgroundTab(
+            context = context,
+            tabId = bgTab.id,
+            isIncognito = bgTab.isIncognito,
+            isDesktopMode = bgTab.isDesktopMode,
+            url = bgTab.url
+        )
+        viewModel.consumeBackgroundLoadRequest()
     }
 
     BackHandler(enabled = activeTab?.canGoBack == true) {
@@ -189,6 +215,13 @@ fun BrowserScreen(
                     .padding(16.dp)
             )
         }
+
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+        )
     }
 
     if (showTabsSheet) {
@@ -233,6 +266,66 @@ fun BrowserScreen(
             onClearAll = viewModel::clearDetectedMedia,
             onClearShortOrGifs = viewModel::clearShortOrGifMedia,
             onDismiss = { showMediaSheet = false }
+        )
+    }
+
+    linkContext?.let { target ->
+        LinkContextSheet(
+            target = target,
+            onOpenInBackground = { url ->
+                viewModel.createBackgroundTab(url, isIncognito = activeTab?.isIncognito == true)
+                coroutineScope.launch {
+                    snackbarHostState.showSnackbar("Pestaña abierta en segundo plano")
+                }
+            },
+            onOpenInNewTab = { url ->
+                viewModel.createTab(isIncognito = false, initialUrl = url)
+            },
+            onOpenInIncognito = { url ->
+                viewModel.createTab(isIncognito = true, initialUrl = url)
+            },
+            onPreviewPage = viewModel::openPagePreview,
+            onCopyLinkUrl = { url ->
+                clipboardManager.setText(AnnotatedString(url))
+                coroutineScope.launch {
+                    snackbarHostState.showSnackbar("Dirección del enlace copiada")
+                }
+            },
+            onCopyLinkText = { text ->
+                clipboardManager.setText(AnnotatedString(text))
+                coroutineScope.launch {
+                    snackbarHostState.showSnackbar("Texto del enlace copiado")
+                }
+            },
+            onAddToReadingList = { title, url ->
+                viewModel.addReadingListBookmark(title, url)
+                coroutineScope.launch {
+                    snackbarHostState.showSnackbar("Añadido a lista de lectura")
+                }
+            },
+            onShareLink = { url ->
+                runCatching {
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_TEXT, url)
+                    }
+                    context.startActivity(Intent.createChooser(shareIntent, "Compartir enlace"))
+                }
+            },
+            onDownloadImage = target.imageUrl?.let { imgUrl ->
+                { viewModel.promptDownload(imgUrl) }
+            },
+            onDismiss = viewModel::dismissLinkContext
+        )
+    }
+
+    previewUrl?.let { urlToPreview ->
+        PagePreviewSheet(
+            previewUrl = urlToPreview,
+            onOpenInNewTab = { url ->
+                viewModel.createTab(isIncognito = activeTab?.isIncognito == true, initialUrl = url)
+            },
+            onDismiss = viewModel::dismissPagePreview
         )
     }
 
@@ -343,32 +436,31 @@ private fun BrowserTopBar(
                     webViewPool = webViewPool,
                     activeTab = activeTab,
                     searchEngineName = searchEngineName,
-                    detectedMediaCount = detectedMedia.size,
-                    onOpenMediaSheet = onOpenMediaSheet,
                     modifier = Modifier.weight(1f)
                 )
 
-                // Tabs Counter Pill
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary),
-                    color = MaterialTheme.colorScheme.surface,
+                // Tabs Counter Pill (crisp 24dp square badge inside 48dp touch target)
+                Box(
+                    contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .minimumInteractiveComponentSize()
+                        .size(48.dp)
                         .clickable(onClick = onOpenTabsSheet)
-                        .padding(horizontal = 4.dp, vertical = 4.dp)
                         .testTag("browser_tabs_button")
                 ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                    Surface(
+                        shape = RoundedCornerShape(7.dp),
+                        border = BorderStroke(1.75.dp, MaterialTheme.colorScheme.primary),
+                        color = Color.Transparent,
+                        modifier = Modifier.size(24.dp)
                     ) {
-                        Text(
-                            text = "$tabsCount",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = if (tabsCount > 99) "99+" else "$tabsCount",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
                     }
                 }
 
@@ -559,8 +651,6 @@ private fun OmnibarAddressField(
     webViewPool: WebViewPool,
     activeTab: BrowserTab?,
     searchEngineName: String,
-    detectedMediaCount: Int,
-    onOpenMediaSheet: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val addressInput by viewModel.addressInput.collectAsStateWithLifecycle()
@@ -569,7 +659,7 @@ private fun OmnibarAddressField(
     val isHttps = activeTab?.url?.startsWith("https://", ignoreCase = true) == true
 
     Surface(
-        shape = RoundedCornerShape(24.dp),
+        shape = RoundedCornerShape(22.dp),
         color = MaterialTheme.colorScheme.surfaceVariant,
         border = BorderStroke(
             1.dp,
@@ -584,7 +674,7 @@ private fun OmnibarAddressField(
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 10.dp),
+                .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(
@@ -601,7 +691,7 @@ private fun OmnibarAddressField(
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                 }
             )
-            Spacer(Modifier.width(6.dp))
+            Spacer(Modifier.width(8.dp))
             Box(modifier = Modifier.weight(1f)) {
                 if (addressInput.isEmpty()) {
                     Text(
@@ -636,37 +726,6 @@ private fun OmnibarAddressField(
                 )
             }
 
-            // Media detector quick button in omnibar
-            if (detectedMediaCount > 0) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.secondary,
-                    modifier = Modifier
-                        .clickable(onClick = onOpenMediaSheet)
-                        .testTag("omnibar_media_badge")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.DownloadForOffline,
-                            contentDescription = "Descargar multimedia",
-                            tint = MaterialTheme.colorScheme.onSecondary,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Text(
-                            text = "$detectedMediaCount",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSecondary
-                        )
-                    }
-                }
-                Spacer(Modifier.width(4.dp))
-            }
-
             // Reload or Clear button
             if (addressInput.isNotEmpty()) {
                 IconButton(
@@ -681,7 +740,7 @@ private fun OmnibarAddressField(
                         }
                     },
                     modifier = Modifier
-                        .size(28.dp)
+                        .size(32.dp)
                         .testTag("browser_reload_button")
                 ) {
                     Icon(
@@ -709,6 +768,7 @@ private fun MediaDetectFab(
 ) {
     val detectedMedia by viewModel.detectedMedia.collectAsStateWithLifecycle()
     val fabCandidates = remember(detectedMedia) { detectedMedia.filterNot { it.isShortOrGif } }
+    val hasYouTube = remember(fabCandidates) { fabCandidates.any { it.id.contains("_yt_") } }
     val hasPlayingMedia = remember(fabCandidates) { fabCandidates.any { it.isPlaying } }
 
     AnimatedVisibility(
@@ -731,6 +791,7 @@ private fun MediaDetectFab(
                 val count = fabCandidates.size
                 Text(
                     text = when {
+                        hasYouTube -> "Descargar video"
                         hasPlayingMedia && count == 1 -> "Descargar video"
                         hasPlayingMedia -> "Reproduciendo ($count)"
                         count == 1 -> "1 archivo"
@@ -751,6 +812,12 @@ private fun keyedWebViewContainer(
     initialUrl: String,
     webViewPool: WebViewPool
 ) {
+    androidx.compose.runtime.DisposableEffect(tabId) {
+        onDispose {
+            webViewPool.pauseTab(tabId)
+        }
+    }
+
     AndroidView(
         factory = { context ->
             FrameLayout(context).apply {
@@ -766,7 +833,8 @@ private fun keyedWebViewContainer(
                 tabId = tabId,
                 isIncognito = isIncognito,
                 isDesktopMode = isDesktopMode,
-                initialUrl = initialUrl
+                initialUrl = initialUrl,
+                deferLoad = true
             )
             if (container.childCount != 1 || container.getChildAt(0) !== wv) {
                 container.removeAllViews()
@@ -779,6 +847,11 @@ private fun keyedWebViewContainer(
                     )
                 )
             }
+            webViewPool.resumeTab(tabId)
+            webViewPool.ensureInitialLoad(tabId, initialUrl)
+        },
+        onRelease = { container ->
+            container.removeAllViews()
         },
         modifier = Modifier.fillMaxSize()
     )
@@ -973,10 +1046,10 @@ private fun MinimalStartPage(
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        AssistChip(
+                        OutlinedButton(
                             onClick = {
                                 val clip = clipboardManager.getText()?.text.orEmpty().trim()
                                 if (clip.isNotEmpty()) {
@@ -984,30 +1057,42 @@ private fun MinimalStartPage(
                                     onSearchSubmit(clip)
                                 }
                             },
-                            label = { Text("Pegar portapapeles") },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Default.ContentPaste,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        )
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier.height(42.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ContentPaste,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Pegar portapapeles",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.weight(1f))
                         Button(
                             onClick = {
                                 focusManager.clearFocus()
                                 if (query.isNotBlank()) onSearchSubmit(query)
                             },
                             enabled = query.isNotBlank(),
-                            shape = RoundedCornerShape(12.dp)
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 22.dp, vertical = 8.dp),
+                            modifier = Modifier.height(42.dp)
                         ) {
-                            Text("Ir")
+                            Text("Ir", maxLines = 1, softWrap = false)
                         }
                     }
                 }
             }
 
-            // Speed Dials (Accesos Rápidos)
+            // Speed Dials (Accesos Rápidos) - 4 uniform columns aligned cleanly with cards
             Column(
                 modifier = Modifier.fillMaxWidth().widthIn(max = 560.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -1018,47 +1103,50 @@ private fun MinimalStartPage(
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface
                 )
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    speedDials.forEach { site ->
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = MaterialTheme.colorScheme.surface,
-                            tonalElevation = 1.dp,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)),
-                            modifier = Modifier
-                                .width(115.dp)
-                                .clickable { onSearchSubmit(site.url) }
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    speedDials.chunked(4).forEach { rowItems ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Column(
-                                modifier = Modifier.padding(vertical = 12.dp, horizontal = 8.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
+                            rowItems.forEach { site ->
                                 Surface(
-                                    shape = CircleShape,
-                                    color = site.color,
-                                    modifier = Modifier.size(38.dp)
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    tonalElevation = 1.dp,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clickable { onSearchSubmit(site.url) }
                                 ) {
-                                    Box(contentAlignment = Alignment.Center) {
+                                    Column(
+                                        modifier = Modifier.padding(vertical = 12.dp, horizontal = 6.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = site.color,
+                                            modifier = Modifier.size(38.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Text(
+                                                    text = site.badge,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = Color.White
+                                                )
+                                            }
+                                        }
                                         Text(
-                                            text = site.badge,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.Bold,
-                                            color = Color.White
+                                            text = site.title,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
                                 }
-                                Text(
-                                    text = site.title,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
                             }
                         }
                     }

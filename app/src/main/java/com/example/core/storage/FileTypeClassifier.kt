@@ -108,12 +108,56 @@ object FileTypeClassifier {
         return cleaned.ifBlank { "download_${System.currentTimeMillis()}" }
     }
 
+    fun normalizeMimeType(mimeType: String?, fileName: String? = null): String {
+        val base = mimeType
+            ?.substringBefore(';')
+            ?.trim()
+            ?.lowercase(Locale.ROOT)
+            ?.takeIf { it.isNotBlank() }
+
+        if (base != null && base != "application/octet-stream" && base != "binary/octet-stream") {
+            return base
+        }
+        return mimeFromFileName(fileName) ?: "application/octet-stream"
+    }
+
+    fun mimeFromFileName(fileName: String?): String? {
+        val ext = fileName?.substringAfterLast('.', "")?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
+            ?: return null
+        return when (ext) {
+            "mp4", "m4v" -> "video/mp4"
+            "webm" -> "video/webm"
+            "mkv" -> "video/x-matroska"
+            "mov" -> "video/quicktime"
+            "3gp" -> "video/3gpp"
+            "avi" -> "video/x-msvideo"
+            "ts", "m2ts" -> "video/mp2t"
+            "m4a", "aac" -> "audio/mp4"
+            "mp3" -> "audio/mpeg"
+            "ogg" -> "audio/ogg"
+            "opus" -> "audio/opus"
+            "flac" -> "audio/flac"
+            "wav" -> "audio/wav"
+            "weba" -> "audio/webm"
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "pdf" -> "application/pdf"
+            "zip" -> "application/zip"
+            "apk" -> "application/vnd.android.package-archive"
+            "txt" -> "text/plain"
+            else -> null
+        }
+    }
+
     fun extensionFromMime(mimeType: String?): String? {
         val clean = mimeType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT) ?: return null
         return when (clean) {
             "video/mp4" -> "mp4"
             "video/webm" -> "webm"
             "video/x-matroska" -> "mkv"
+            "video/quicktime" -> "mov"
             "audio/mpeg" -> "mp3"
             "audio/mp4", "audio/aac" -> "m4a"
             "audio/ogg" -> "ogg"
