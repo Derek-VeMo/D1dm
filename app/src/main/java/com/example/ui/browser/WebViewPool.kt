@@ -349,19 +349,9 @@ class WebViewPool(
                         return true
                     }
 
-                    // Block explicit ad/popunder navigations (never blocks legitimate redirects like youtube.com -> m.youtube.com)
-                    if (isAdBlockEnabled()) {
-                        val decision = adBlocker.evaluateRequest(
-                            requestUrl = reqUrl,
-                            pageHost = pageHost,
-                            resourceType = RequestResourceType.DOCUMENT,
-                            tabId = tabId,
-                            isIncognito = isIncognito
-                        )
-                        if (decision.blocked) {
-                            onAdBlocked()
-                            return true
-                        }
+                    // Never block main frame document navigations
+                    if (request?.isForMainFrame == true) {
+                        return false
                     }
 
                     if (isPopupBlockEnabled() &&

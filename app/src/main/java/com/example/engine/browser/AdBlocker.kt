@@ -26,10 +26,22 @@ class AdBlocker(
         "fonts.gstatic.com",
         "ajax.googleapis.com",
         "accounts.google.com",
+        "apis.google.com",
         "www.gstatic.com",
+        "gstatic.com",
+        "googleapis.com",
         "challenges.cloudflare.com",
+        "cloudflare.com",
         "hcaptcha.com",
-        "recaptcha.net"
+        "recaptcha.net",
+        "arkoselabs.com",
+        "funcaptcha.com",
+        "geetest.com",
+        "bing.com",
+        "www.bing.com",
+        "duckduckgo.com",
+        "yahoo.com",
+        "search.brave.com"
     ) + AbpFilterEngine.AUTH_AND_PAYMENT_ALLOWLIST
 
     private val blockedHosts = hashSetOf(
@@ -542,8 +554,6 @@ class AdBlocker(
         "/track.",
         "/telemetry/",
         "/telemetry?",
-        "/collect/",
-        "/collect?",
         "/metrics/",
         "/metrics?",
         "/beacon/",
@@ -698,6 +708,17 @@ class AdBlocker(
 
         val host = extractHostLower(requestUrl) ?: return AdBlockDecision(blocked = false)
         if (isAllowlistedHost(host)) return AdBlockDecision(blocked = false)
+
+        // Never apply heuristic fallback path matching to documents, iframes, scripts, or stylesheets
+        // unless the host is an explicit ad host or ad subdomain.
+        val isExplicitAdHost = isHostBlocked(host) || hasAdSubdomainLabel(host) || blockedHostKeywords.any { host.contains(it) }
+        if (!isExplicitAdHost && (resourceType == RequestResourceType.DOCUMENT ||
+            resourceType == RequestResourceType.SUBDOCUMENT ||
+            resourceType == RequestResourceType.SCRIPT ||
+            resourceType == RequestResourceType.STYLESHEET
+        )) {
+            return AdBlockDecision(blocked = false)
+        }
 
         val pathStart = findPathStart(requestUrl)
         val pathAndQuery = if (pathStart in 0 until requestUrl.length) {
@@ -993,7 +1014,7 @@ class AdBlocker(
 
                         if (win.navigator && win.navigator.sendBeacon) {
                             var origBeacon = win.navigator.sendBeacon.bind(win.navigator);
-                            var beaconBlockRe = /(doubleclick|google-analytics|googletagmanager|ptracking|api\/stats\/ads|api\/stats\/atr|hotjar|clarity\.ms|mc\.yandex|exoclick|tsyndicate|adsterra|popads|trafficstars|strpst|collect)/i;
+                            var beaconBlockRe = /(doubleclick|google-analytics|googletagmanager|ptracking|api\/stats\/ads|api\/stats\/atr|hotjar|clarity\.ms|mc\.yandex|exoclick|tsyndicate|adsterra|popads|trafficstars|strpst)/i;
                             win.navigator.sendBeacon = function(url, data) {
                                 if (typeof url === 'string' && beaconBlockRe.test(url)) {
                                     return true;
@@ -1015,33 +1036,7 @@ class AdBlocker(
                             });
                         }
 
-                        if (win.XMLHttpRequest && win.XMLHttpRequest.prototype) {
-                            var origXhrOpen = win.XMLHttpRequest.prototype.open;
-                            var origXhrSend = win.XMLHttpRequest.prototype.send;
-                            var xhrAdRe = /(doubleclick|googlesyndication|googleadservices|google-analytics|googletagmanager|ptracking|api\/stats\/ads|api\/stats\/atr|youtubei\/v1\/player\/ad_break|get_midroll_info|hotjar|clarity\.ms|mc\.yandex|exoclick|tsyndicate|adsterra|popads|taboola|outbrain|mgid|revcontent|vast\.xml|vmap\.xml)/i;
-                            win.XMLHttpRequest.prototype.open = function(method, url) {
-                                this.__d1dmUrl = (typeof url === 'string') ? url : '';
-                                this.__d1dmBlocked = xhrAdRe.test(this.__d1dmUrl);
-                                return origXhrOpen.apply(this, arguments);
-                            };
-                            win.XMLHttpRequest.prototype.send = function() {
-                                if (this.__d1dmBlocked) {
-                                    try {
-                                        Object.defineProperty(this, 'readyState', { value: 4, configurable: true });
-                                        Object.defineProperty(this, 'status', { value: 200, configurable: true });
-                                        Object.defineProperty(this, 'responseText', { value: '{}', configurable: true });
-                                        Object.defineProperty(this, 'response', { value: '{}', configurable: true });
-                                    } catch (e) {}
-                                    var self = this;
-                                    setTimeout(function() {
-                                        if (typeof self.onreadystatechange === 'function') self.onreadystatechange();
-                                        if (typeof self.onload === 'function') self.onload();
-                                    }, 0);
-                                    return;
-                                }
-                                return origXhrSend.apply(this, arguments);
-                            };
-                        }
+
 
                         if (win.WebSocket) {
                             try {
