@@ -1,6 +1,7 @@
 package com.example.ui.navigation
 
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -25,15 +26,18 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -42,13 +46,18 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.core.di.AppContainer
+import com.example.domain.model.AppUpdateState
 import com.example.ui.browser.BrowserScreen
 import com.example.ui.browser.BrowserViewModel
 import com.example.ui.browser.WebViewPool
+import com.example.ui.components.AppUpdateBanner
+import com.example.ui.components.AppUpdateDialog
 import com.example.ui.downloads.DownloadsScreen
 import com.example.ui.downloads.DownloadsViewModel
 import com.example.ui.settings.SettingsScreen
 import com.example.ui.settings.SettingsViewModel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -70,6 +79,10 @@ private data class TopLevelDestination(
 
 @Composable
 fun D1dmAppRoot(container: AppContainer) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val appUpdateManager = container.appUpdateManager
+
     val browserViewModel: BrowserViewModel = viewModel(
         factory = BrowserViewModel.factory(
             browserRepository = container.browserRepository,
@@ -89,7 +102,10 @@ fun D1dmAppRoot(container: AppContainer) {
         )
     )
     val settingsViewModel: SettingsViewModel = viewModel(
-        factory = SettingsViewModel.factory(container.settingsRepository)
+        factory = SettingsViewModel.factory(
+            settingsRepository = container.settingsRepository,
+            appUpdateManager = appUpdateManager
+        )
     )
 
     val activeDownloadsCount by remember(downloadsViewModel) {
@@ -97,6 +113,33 @@ fun D1dmAppRoot(container: AppContainer) {
             .map { state -> state.downloads.count { it.status.isActive } }
             .distinctUntilChanged()
     }.collectAsStateWithLifecycle(initialValue = 0)
+
+    val updateState by appUpdateManager.state.collectAsStateWithLifecycle()
+    val hasAvailableUpdate = updateState is AppUpdateState.Available ||
+        updateState is AppUpdateState.ReadyToInstall
+
+    LaunchedEffect(appUpdateManager) {
+        appUpdateManager.cleanupOldApks()
+        appUpdateManager.checkForUpdates(manual = false)
+    }
+
+    LaunchedEffect(appUpdateManager) {
+        appUpdateManager.installEvents.collect { apkPath ->
+            runCatching {
+                context.startActivity(appUpdateManager.buildInstallIntent(apkPath))
+            }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, appUpdateManager) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                appUpdateManager.onHostResumed()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val webViewPool = remember(container) {
         WebViewPool(
@@ -188,7 +231,8 @@ fun D1dmAppRoot(container: AppContainer) {
                                     DestinationIcon(
                                         dest = dest,
                                         selected = selected,
-                                        activeDownloadsCount = activeDownloadsCount
+                                        activeDownloadsCount = activeDownloadsCount,
+                                        hasAvailableUpdate = hasAvailableUpdate
                                     )
                                 },
                                 label = { Text(dest.label) },
@@ -215,7 +259,8 @@ fun D1dmAppRoot(container: AppContainer) {
                                     DestinationIcon(
                                         dest = dest,
                                         selected = selected,
-                                        activeDownloadsCount = activeDownloadsCount
+                                        activeDownloadsCount = activeDownloadsCount,
+                                        hasAvailableUpdate = hasAvailableUpdate
                                     )
                                 },
                                 label = { Text(dest.label) },
@@ -225,50 +270,105 @@ fun D1dmAppRoot(container: AppContainer) {
                     }
                 }
 
-                NavHost(
-                    navController = navController,
-                    startDestination = BrowserRoute,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    composable<BrowserRoute> {
-                        BrowserScreen(
-                            viewModel = browserViewModel,
-                            webViewPool = webViewPool
-                        )
-                    }
-                    composable<DownloadsRoute> {
-                        DownloadsScreen(viewModel = downloadsViewModel)
-                    }
-                    composable<SettingsRoute> {
-                        SettingsScreen(viewModel = settingsViewModel)
+                Column(modifier = Modifier.weight(1f)) {
+                    AppUpdateBanner(
+                        updateState = updateState,
+                        onActionClick = {
+                            when (val st = updateState) {
+                                is AppUpdateState.Available -> appUpdateManager.startDownloadAndInstall(st.info)
+                                is AppUpdateState.ReadyToInstall -> {
+                                    if (st.needsInstallPermission) {
+                                        runCatching {
+                                            context.startActivity(appUpdateManager.buildUnknownSourcesSettingsIntent())
+                                        }
+                                    } else {
+                                        runCatching {
+                                            context.startActivity(appUpdateManager.buildInstallIntent(st.apkFilePath))
+                                        }
+                                    }
+                                }
+                                else -> appUpdateManager.showUpdateDialog()
+                            }
+                        }
+                    )
+
+                    NavHost(
+                        navController = navController,
+                        startDestination = BrowserRoute,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        composable<BrowserRoute> {
+                            BrowserScreen(
+                                viewModel = browserViewModel,
+                                webViewPool = webViewPool
+                            )
+                        }
+                        composable<DownloadsRoute> {
+                            DownloadsScreen(viewModel = downloadsViewModel)
+                        }
+                        composable<SettingsRoute> {
+                            SettingsScreen(viewModel = settingsViewModel)
+                        }
                     }
                 }
             }
         }
     }
+
+    AppUpdateDialog(
+        updateState = updateState,
+        onStartDownload = appUpdateManager::startDownloadAndInstall,
+        onInstallNow = { apkPath ->
+            runCatching {
+                context.startActivity(appUpdateManager.buildInstallIntent(apkPath))
+            }
+        },
+        onOpenPermissionSettings = {
+            runCatching {
+                context.startActivity(appUpdateManager.buildUnknownSourcesSettingsIntent())
+            }
+        },
+        onDismiss = appUpdateManager::dismissDialog
+    )
 }
 
 @Composable
 private fun DestinationIcon(
     dest: TopLevelDestination,
     selected: Boolean,
-    activeDownloadsCount: Int
+    activeDownloadsCount: Int,
+    hasAvailableUpdate: Boolean
 ) {
     val iconVector = if (selected) dest.selectedIcon else dest.unselectedIcon
-    if (dest.route == DownloadsRoute && activeDownloadsCount > 0) {
-        BadgedBox(
-            badge = {
-                Badge(
-                    containerColor = MaterialTheme.colorScheme.secondary,
-                    contentColor = MaterialTheme.colorScheme.onSecondary
-                ) {
-                    Text(activeDownloadsCount.toString())
+    when {
+        dest.route == DownloadsRoute && activeDownloadsCount > 0 -> {
+            BadgedBox(
+                badge = {
+                    Badge(
+                        containerColor = MaterialTheme.colorScheme.secondary,
+                        contentColor = MaterialTheme.colorScheme.onSecondary
+                    ) {
+                        Text(activeDownloadsCount.toString())
+                    }
                 }
+            ) {
+                Icon(imageVector = iconVector, contentDescription = dest.label)
             }
-        ) {
+        }
+
+        dest.route == SettingsRoute && hasAvailableUpdate -> {
+            BadgedBox(
+                badge = {
+                    Badge(containerColor = MaterialTheme.colorScheme.secondary)
+                }
+            ) {
+                Icon(imageVector = iconVector, contentDescription = dest.label)
+            }
+        }
+
+        else -> {
             Icon(imageVector = iconVector, contentDescription = dest.label)
         }
-    } else {
-        Icon(imageVector = iconVector, contentDescription = dest.label)
     }
 }
+

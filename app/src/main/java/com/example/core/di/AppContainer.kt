@@ -13,6 +13,7 @@ import com.example.engine.browser.MediaSniffer
 import com.example.engine.download.QueueCoordinator
 import com.example.engine.download.SegmentedDownloader
 import com.example.engine.media.HlsDashDownloader
+import com.example.engine.update.AppUpdateManager
 import okhttp3.OkHttpClient
 
 class AppContainer(context: Context) {
@@ -57,5 +58,10 @@ class AppContainer(context: Context) {
 
     val settingsRepository: SettingsRepository = SettingsRepository(
         dataStore = settingsDataStore
+    )
+
+    val appUpdateManager: AppUpdateManager = AppUpdateManager(
+        context = appContext,
+        okHttpClient = okHttpClient
     )
 }

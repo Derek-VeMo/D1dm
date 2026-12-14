@@ -65,11 +65,37 @@ jobs:
         run: |
           ls -lh app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Upload APK to Artifacts
+      - name: Generate Version Metadata
+        run: |
+          python3 - <<'EOF'
+          import json, os, subprocess
+          run_num = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
+          sha = os.environ.get("GITHUB_SHA", "")
+          short_sha = sha[:7] if sha else "unknown"
+          try:
+              msg = subprocess.check_output(["git", "log", "-1", "--pretty=%s"], text=True).strip()
+          except Exception:
+              msg = ""
+          data = {
+              "versionCode": run_num + 1,
+              "versionName": f"1.0.{run_num}",
+              "commitSha": sha,
+              "shortSha": short_sha,
+              "commitMessage": msg,
+              "apkUrl": "https://github.com/Derek-VeMo/D1dm/releases/latest/download/app-debug.apk"
+          }
+          with open("version.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+          print(json.dumps(data, ensure_ascii=False, indent=2))
+          EOF
+
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: app-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            version.json
           if-no-files-found: error
 
       - name: Publish GitHub Release
@@ -81,6 +107,9 @@ jobs:
           name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'Latest Release' }}
           draft: false
           prerelease: false
-          files: app/build/outputs/apk/debug/app-debug.apk
+          make_latest: true
+          files: |
+            app/build/outputs/apk/debug/app-debug.apk
+            version.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -5,15 +5,19 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.repository.SettingsRepository
 import com.example.domain.model.AppSettings
+import com.example.domain.model.AppUpdateInfo
+import com.example.domain.model.AppUpdateState
 import com.example.domain.model.SearchEngineOption
 import com.example.domain.model.ThemeMode
+import com.example.engine.update.AppUpdateManager
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 class SettingsViewModel(
-    private val settingsRepository: SettingsRepository
+    private val settingsRepository: SettingsRepository,
+    private val appUpdateManager: AppUpdateManager? = null
 ) : ViewModel() {
 
     val settings: StateFlow<AppSettings> = settingsRepository.settings.stateIn(
@@ -21,6 +25,20 @@ class SettingsViewModel(
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = AppSettings()
     )
+
+    val updateState: StateFlow<AppUpdateState>? = appUpdateManager?.state
+
+    fun checkForUpdatesManual() {
+        appUpdateManager?.checkForUpdates(manual = true)
+    }
+
+    fun startAppUpdate(info: AppUpdateInfo) {
+        appUpdateManager?.startDownloadAndInstall(info)
+    }
+
+    fun showUpdateDialog() {
+        appUpdateManager?.showUpdateDialog()
+    }
 
     fun setSearchEngine(option: SearchEngineOption) {
         viewModelScope.launch { settingsRepository.setSearchEngine(option) }
@@ -55,11 +73,14 @@ class SettingsViewModel(
     }
 
     companion object {
-        fun factory(settingsRepository: SettingsRepository): ViewModelProvider.Factory =
+        fun factory(
+            settingsRepository: SettingsRepository,
+            appUpdateManager: AppUpdateManager? = null
+        ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                    return SettingsViewModel(settingsRepository) as T
+                    return SettingsViewModel(settingsRepository, appUpdateManager) as T
                 }
             }
     }

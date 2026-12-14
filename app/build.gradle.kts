@@ -13,12 +13,22 @@ android {
   namespace = "com.example"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
+  val ciRunNumber = providers.environmentVariable("GITHUB_RUN_NUMBER").orNull?.toIntOrNull()
+  val ciCommitSha = providers.environmentVariable("GITHUB_SHA").orNull
+    ?.take(7)
+    ?.takeIf { it.isNotBlank() }
+    ?: "local"
+
   defaultConfig {
     applicationId = "com.aistudio.d1dm.kmpzvx"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = if (ciRunNumber != null) ciRunNumber + 1 else 1
+    versionName = if (ciRunNumber != null) "1.0.$ciRunNumber" else "1.0"
+
+    buildConfigField("String", "GITHUB_OWNER", "\"Derek-VeMo\"")
+    buildConfigField("String", "GITHUB_REPO", "\"D1dm\"")
+    buildConfigField("String", "BUILD_SHA", "\"$ciCommitSha\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
