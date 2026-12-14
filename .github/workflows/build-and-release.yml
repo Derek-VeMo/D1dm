@@ -100,18 +100,28 @@ jobs:
             version.json
           if-no-files-found: error
 
+      - name: Prepare Release Info
+        id: rel
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            echo "tag=${{ github.ref_name }}" >> $GITHUB_OUTPUT
+            echo "title=${{ github.ref_name }}" >> $GITHUB_OUTPUT
+          else
+            echo "tag=v1.0.${{ github.run_number }}" >> $GITHUB_OUTPUT
+            echo "title=D1dm v1.0.${{ github.run_number }}" >> $GITHUB_OUTPUT
+          fi
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v1.0.{0}', github.run_number) }}
+          tag_name: ${{ steps.rel.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('D1dm v1.0.{0} (Build #{0})', github.run_number) }}
+          name: ${{ steps.rel.outputs.title }}
           body: |
             ## Actualización automática de D1dm
-            - **Compilación:** #${{ github.run_number }}
-            - **Commit:** ${{ github.sha }}
-            - **Mensaje:** ${{ github.event.head_commit.message }}
+            - Compilación: ${{ steps.rel.outputs.tag }}
+            - Commit: ${{ github.sha }}
           draft: false
           prerelease: false
           make_latest: true
@@ -120,3 +130,4 @@ jobs:
             version.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
