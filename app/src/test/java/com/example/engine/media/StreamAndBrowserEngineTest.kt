@@ -13,19 +13,30 @@ class StreamAndBrowserEngineTest {
         val master = """
             #EXTM3U
             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="English",URI="audio/eng.m3u8"
-            #EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720,CODECS="avc1.4d401f",AUDIO="aac"
+            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Español",LANGUAGE="es",URI="subs/es.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720,CODECS="avc1.4d401f",AUDIO="aac",SUBTITLES="subs"
             720p/index.m3u8
-            #EXT-X-STREAM-INF:BANDWIDTH=3500000,RESOLUTION=1920x1080,CODECS="avc1.640028",AUDIO="aac"
+            #EXT-X-STREAM-INF:BANDWIDTH=3500000,RESOLUTION=1920x1080,CODECS="avc1.640028",AUDIO="aac",SUBTITLES="subs"
             1080p/index.m3u8
         """.trimIndent()
 
         val result = HlsParser.parse("https://cdn.example.com/videos/master.m3u8", master)
         assertTrue(result is HlsParseResult.Master)
-        val variants = (result as HlsParseResult.Master).variants
-        assertEquals(2, variants.size)
-        assertEquals(1080, variants[0].height)
-        assertEquals("https://cdn.example.com/videos/1080p/index.m3u8", variants[0].url)
-        assertEquals("https://cdn.example.com/videos/audio/eng.m3u8", variants[0].audioUrl)
+        val masterResult = result as HlsParseResult.Master
+        val variants = masterResult.variants
+        assertEquals(3, variants.size)
+        val videoVariants = variants.filterNot { it.isAudioOnly }
+        val audioVariants = variants.filter { it.isAudioOnly }
+        assertEquals(2, videoVariants.size)
+        assertEquals(1, audioVariants.size)
+        assertEquals(1080, videoVariants[0].height)
+        assertEquals("https://cdn.example.com/videos/1080p/index.m3u8", videoVariants[0].url)
+        assertEquals("https://cdn.example.com/videos/audio/eng.m3u8", videoVariants[0].audioUrl)
+        assertEquals("https://cdn.example.com/videos/audio/eng.m3u8", audioVariants[0].url)
+        assertEquals(1, masterResult.subtitles.size)
+        assertEquals("Español", masterResult.subtitles[0].label)
+        assertEquals("es", masterResult.subtitles[0].languageCode)
+        assertEquals("https://cdn.example.com/videos/subs/es.m3u8", masterResult.subtitles[0].url)
     }
 
     @Test(expected = DrmProtectedStreamException::class)
@@ -232,4 +243,168 @@ class StreamAndBrowserEngineTest {
             tempOut.delete()
         }
     }
+
+    @Test
+    fun `adBlocker blocks youtube ad endpoints, rotating popunders, and keeps fonts and videoplayback`() {
+        val blocker = AdBlocker()
+        assertTrue(blocker.shouldBlock("https://m.youtube.com/youtubei/v1/player/ad_break", "m.youtube.com"))
+        assertTrue(blocker.shouldBlock("https://www.youtube.com/api/stats/ads?adformat=1", "www.youtube.com"))
+        assertTrue(blocker.shouldBlock("https://randomcdn.xyz/afu.php?zoneid=9911", "streaming.site"))
+        assertTrue(blocker.shouldBlock("https://cdn.exdynsrv.com/pop.js", "streaming.site"))
+        assertFalse(blocker.shouldBlock("https://fonts.gstatic.com/s/inter/v12/font.woff2", "example.com"))
+        assertFalse(blocker.shouldBlock("https://rr2---sn-4g5e6ns7.googlevideo.com/videoplayback?itag=18", "m.youtube.com"))
+    }
+
+    @Test
+    fun `mediaSniffer preserves extracted YouTube candidate across redirects for same videoId`() {
+        val sniffer = com.example.engine.browser.MediaSniffer(AdBlocker())
+        val ytCandidate = com.example.domain.model.MediaCandidate(
+            id = "t1_yt_dQw4w9WgXcQ",
+            url = "https://rr1.googlevideo.com/videoplayback?itag=18",
+            title = "Demo.mp4",
+            mimeType = "video/mp4",
+            sourcePageUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            isPlaying = true
+        )
+        sniffer.registerExtractedCandidate("t1", ytCandidate)
+
+        // Redirect from www.youtube.com to m.youtube.com for the same videoId must preserve the candidate
+        sniffer.clearTabForNavigation("t1", "https://m.youtube.com/watch?v=dQw4w9WgXcQ")
+        assertTrue(sniffer.hasYouTubeCandidate("t1", "dQw4w9WgXcQ"))
+
+        // Navigating to a different video clears the previous one
+        sniffer.clearTabForNavigation("t1", "https://m.youtube.com/watch?v=abc12345678")
+        assertFalse(sniffer.hasYouTubeCandidate("t1", "dQw4w9WgXcQ"))
+    }
+
+    @Test
+    fun `passwordRepository hostsMatch matches subdomains cleanly without false positives`() {
+        assertTrue(com.example.data.repository.PasswordRepository.hostsMatch("accounts.google.com", "google.com"))
+        assertTrue(com.example.data.repository.PasswordRepository.hostsMatch("m.github.com", "github.com"))
+        assertTrue(com.example.data.repository.PasswordRepository.hostsMatch("login.yahoo.co.uk", "www.yahoo.co.uk"))
+        assertFalse(com.example.data.repository.PasswordRepository.hostsMatch("evilgoogle.com", "google.com"))
+    }
+
+    @Test
+    fun `abpFilterEngine evaluates third-party, resource types, exceptions, payment allowlist, youtube ads, and per-tab state`() {
+        val blocker = AdBlocker()
+
+        // YouTube ad videoplayback blocked, normal main stream preserved
+        assertTrue(
+            blocker.evaluateRequest(
+                requestUrl = "https://rr1---sn-4g5e6ns7.googlevideo.com/videoplayback?itag=18&oad=1&ctier=L",
+                pageHost = "m.youtube.com",
+                resourceType = com.example.engine.browser.RequestResourceType.MEDIA,
+                tabId = "tabA"
+            ).blocked
+        )
+        assertFalse(
+            blocker.evaluateRequest(
+                requestUrl = "https://rr1---sn-4g5e6ns7.googlevideo.com/videoplayback?itag=18&clen=50000",
+                pageHost = "m.youtube.com",
+                resourceType = com.example.engine.browser.RequestResourceType.MEDIA,
+                tabId = "tabA"
+            ).blocked
+        )
+
+        // Auth & payment gateways remain compatible
+        assertFalse(blocker.shouldBlock("https://js.stripe.com/v3/", "shop.example.com"))
+        assertFalse(blocker.shouldBlock("https://www.paypal.com/sdk/js", "shop.example.com"))
+        assertFalse(blocker.shouldBlock("https://accounts.google.com/o/oauth2/auth", "example.com"))
+
+        // Custom ABP rule reload + $domain + @@ exception
+        blocker.reloadRules(
+            listOf(
+                "||customtracker.example^${'$'}script,third-party,domain=news.example.com",
+                "@@||allowed.customtracker.example^"
+            )
+        )
+        assertTrue(
+            blocker.evaluateRequest(
+                requestUrl = "https://cdn.customtracker.example/t.js",
+                pageHost = "news.example.com",
+                resourceType = com.example.engine.browser.RequestResourceType.SCRIPT,
+                tabId = "tabA"
+            ).blocked
+        )
+        assertFalse(
+            blocker.evaluateRequest(
+                requestUrl = "https://allowed.customtracker.example/t.js",
+                pageHost = "news.example.com",
+                resourceType = com.example.engine.browser.RequestResourceType.SCRIPT,
+                tabId = "tabA"
+            ).blocked
+        )
+
+        // Per-tab logs populated cleanly for tabA and isolated from tabB
+        assertTrue(blocker.logsByTab.value["tabA"].orEmpty().size >= 2)
+        assertTrue(blocker.logsByTab.value["tabB"].isNullOrEmpty())
+
+        // Per-domain pause disables blocking for news.example.com only
+        assertTrue(blocker.toggleDomainPause("news.example.com"))
+        assertFalse(
+            blocker.evaluateRequest(
+                requestUrl = "https://cdn.customtracker.example/t.js",
+                pageHost = "news.example.com",
+                resourceType = com.example.engine.browser.RequestResourceType.SCRIPT,
+                tabId = "tabA"
+            ).blocked
+        )
+        assertFalse(blocker.toggleDomainPause("news.example.com"))
+
+        // Tracking parameter stripping preserves real query params
+        val cleaned = blocker.stripTrackingParams(
+            url = "https://news.example.com/article?id=42&utm_source=twitter&fbclid=xyz123",
+            pageHost = "news.example.com",
+            tabId = "tabA"
+        )
+        assertEquals("https://news.example.com/article?id=42", cleaned)
+
+        // Tab cleanup wipes logs & counters
+        blocker.clearTab("tabA")
+        assertTrue(blocker.logsByTab.value["tabA"].isNullOrEmpty())
+        assertEquals(null, blocker.statsByTab.value["tabA"])
+    }
+
+    @Test
+    fun `abpFilterEngine isolates incognito paused domains per tab and applies csp rules without blocking document`() {
+        val blocker = AdBlocker()
+        blocker.reloadRules(
+            listOf(
+                "||streaming.example^${'$'}csp=script-src 'self' 'unsafe-inline'"
+            )
+        )
+
+        // Document load should not be blocked by $csp rule; instead CSP policy is exposed for injection
+        val docDecision = blocker.evaluateRequest(
+            requestUrl = "https://streaming.example/watch",
+            pageHost = "streaming.example",
+            resourceType = com.example.engine.browser.RequestResourceType.DOCUMENT,
+            tabId = "priv1",
+            isIncognito = true
+        )
+        assertFalse(docDecision.blocked)
+        val cspPolicies = blocker.getCspPoliciesForPage(
+            pageUrl = "https://streaming.example/watch",
+            pageHost = "streaming.example",
+            tabId = "priv1",
+            isIncognito = true
+        )
+        assertEquals(listOf("script-src 'self' 'unsafe-inline'"), cspPolicies)
+
+        // Pausing domain in incognito tab priv1 must NOT leak to normal tabs or incognito tab priv2
+        assertTrue(blocker.toggleDomainPause("streaming.example", tabId = "priv1", isIncognito = true))
+        assertTrue(blocker.isDomainPaused("streaming.example", tabId = "priv1", isIncognito = true))
+        assertFalse(blocker.isDomainPaused("streaming.example", tabId = "priv2", isIncognito = true))
+        assertFalse(blocker.isDomainPaused("streaming.example", tabId = "norm1", isIncognito = false))
+        assertFalse(blocker.pausedDomains.value.contains("streaming.example"))
+        assertTrue(blocker.getCspPoliciesForPage("https://streaming.example/watch", "streaming.example", "priv1", true).isEmpty())
+
+        // Clearing incognito tab wipes its paused domain state
+        blocker.clearTab("priv1")
+        assertFalse(blocker.isDomainPaused("streaming.example", tabId = "priv1", isIncognito = true))
+        assertTrue(blocker.incognitoPausedByTab.value["priv1"].isNullOrEmpty())
+    }
 }
+
+

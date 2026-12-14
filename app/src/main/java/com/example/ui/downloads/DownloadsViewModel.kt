@@ -9,11 +9,13 @@ import com.example.core.storage.ScopedStorageManager
 import com.example.data.repository.DownloadRepository
 import com.example.data.repository.SettingsRepository
 import com.example.domain.model.AppSettings
+import com.example.domain.model.DownloadContainer
 import com.example.domain.model.DownloadStatus
 import com.example.domain.model.DownloadTask
 import com.example.domain.model.MediaCandidate
 import com.example.domain.model.StreamFormat
 import com.example.domain.model.StreamVariant
+import com.example.domain.model.SubtitleTrack
 import com.example.engine.media.HlsDashDownloader
 import com.example.engine.media.YouTubeExtractor
 import kotlinx.coroutines.Dispatchers
@@ -158,12 +160,32 @@ class DownloadsViewModel(
         }
     }
 
-    fun enqueueYouTubeVariant(candidate: MediaCandidate, chosenVariant: StreamVariant?) {
+    fun enqueueYouTubeVariant(
+        candidate: MediaCandidate,
+        chosenVariant: StreamVariant?,
+        containerOverride: DownloadContainer? = null,
+        selectedAudioVariant: StreamVariant? = null,
+        clipStartMs: Long? = null,
+        clipEndMs: Long? = null
+    ) {
         viewModelScope.launch {
             val settings = settingsRepository.settings.first()
             val resolvedVariant = chosenVariant ?: candidate.variants.firstOrNull()
-            val resolvedFormat = resolvedVariant?.formatOverride ?: candidate.format
-            val targetUrl = resolvedVariant?.url ?: candidate.url
+            val wantAudioOnly = resolvedVariant?.isAudioOnly == true || containerOverride == DownloadContainer.M4A
+            val hasTrim = (clipStartMs != null && clipStartMs > 0L) || (clipEndMs != null && clipEndMs > 0L)
+
+            var resolvedFormat = resolvedVariant?.formatOverride ?: candidate.format
+            var targetUrl = resolvedVariant?.url ?: candidate.url
+
+            if (wantAudioOnly && selectedAudioVariant != null &&
+                selectedAudioVariant.formatOverride == StreamFormat.DIRECT &&
+                !hasTrim
+            ) {
+                targetUrl = selectedAudioVariant.url
+                resolvedFormat = StreamFormat.DIRECT
+            } else if ((hasTrim || wantAudioOnly) && resolvedFormat == StreamFormat.DIRECT) {
+                resolvedFormat = StreamFormat.DUAL_MP4
+            }
 
             val mergedExtra = candidate.headers + (resolvedVariant?.headers.orEmpty())
             val extraHeaders = withContext(Dispatchers.IO) {
@@ -176,17 +198,34 @@ class DownloadsViewModel(
 
             if (resolvedVariant != null) {
                 if (resolvedFormat == StreamFormat.DUAL_MP4 && !resolvedVariant.audioUrl.isNullOrBlank()) {
-                    extraHeaders[HlsDashDownloader.HEADER_AUDIO_URL] = resolvedVariant.audioUrl
+                    extraHeaders[HlsDashDownloader.HEADER_AUDIO_URL] = selectedAudioVariant?.url ?: resolvedVariant.audioUrl
                 } else if (resolvedFormat == StreamFormat.HLS || resolvedFormat == StreamFormat.DASH) {
                     extraHeaders[HlsDashDownloader.HEADER_VARIANT_ID] = resolvedVariant.url
+                    if (selectedAudioVariant != null) {
+                        extraHeaders[HlsDashDownloader.HEADER_AUDIO_VARIANT_URL] = selectedAudioVariant.url
+                    }
                 }
             }
+            if (wantAudioOnly && resolvedFormat != StreamFormat.DIRECT) {
+                extraHeaders[HlsDashDownloader.HEADER_AUDIO_ONLY] = "true"
+            }
+            if (clipStartMs != null && clipStartMs >= 0L && hasTrim) {
+                extraHeaders[HlsDashDownloader.HEADER_CLIP_START_MS] = clipStartMs.toString()
+            }
+            if (clipEndMs != null && clipEndMs > 0L && hasTrim) {
+                extraHeaders[HlsDashDownloader.HEADER_CLIP_END_MS] = clipEndMs.toString()
+            }
 
-            val resolvedMime = resolvedVariant?.mimeType ?: candidate.mimeType
+            val resolvedMime = when {
+                wantAudioOnly -> "audio/mp4"
+                else -> resolvedVariant?.mimeType ?: candidate.mimeType
+            }
             val baseName = candidate.title.substringBeforeLast('.', candidate.title)
             val suggestedFileName = when {
-                resolvedVariant?.isAudioOnly == true -> {
-                    val audioExt = FileTypeClassifier.extensionFromMime(resolvedMime) ?: "m4a"
+                wantAudioOnly -> {
+                    val audioExt = if (resolvedFormat == StreamFormat.DIRECT) {
+                        FileTypeClassifier.extensionFromMime(selectedAudioVariant?.mimeType ?: resolvedMime) ?: "m4a"
+                    } else "m4a"
                     "$baseName.$audioExt"
                 }
                 resolvedFormat != StreamFormat.DIRECT -> "$baseName.mp4"
@@ -202,6 +241,33 @@ class DownloadsViewModel(
                 speedLimitKBps = settings.speedLimitKBps,
                 headers = extraHeaders,
                 streamFormatOverride = resolvedFormat
+            )
+            _youtubeCandidatePrompt.value = null
+        }
+    }
+
+    fun enqueueSubtitleDownload(candidate: MediaCandidate, subtitle: SubtitleTrack) {
+        viewModelScope.launch {
+            val settings = settingsRepository.settings.first()
+            val baseName = candidate.title.substringBeforeLast('.', candidate.title)
+            val langTag = subtitle.languageCode.ifBlank { "sub" }
+            val ext = if (subtitle.mimeType.contains("subrip", true)) "srt" else "vtt"
+            val headers = withContext(Dispatchers.IO) {
+                CookieBridge.buildHeadersMap(
+                    url = subtitle.url,
+                    referer = candidate.sourcePageUrl,
+                    extraHeaders = candidate.headers
+                )
+            }
+            downloadRepository.enqueueDownload(
+                url = subtitle.url,
+                suggestedFileName = "${baseName}_$langTag.$ext",
+                mimeType = subtitle.mimeType,
+                connectionsCount = 1,
+                wifiOnly = settings.wifiOnlyDefault,
+                speedLimitKBps = settings.speedLimitKBps,
+                headers = headers,
+                streamFormatOverride = StreamFormat.DIRECT
             )
             _youtubeCandidatePrompt.value = null
         }

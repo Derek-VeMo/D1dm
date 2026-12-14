@@ -1,6 +1,7 @@
 package com.example.engine.media
 
 import com.example.domain.model.StreamVariant
+import com.example.domain.model.SubtitleTrack
 import org.w3c.dom.Element
 import org.xml.sax.InputSource
 import java.io.StringReader
@@ -24,7 +25,8 @@ data class DashManifest(
     val manifestUrl: String,
     val durationSec: Double,
     val videoTracks: List<DashTrack>,
-    val audioTracks: List<DashTrack>
+    val audioTracks: List<DashTrack>,
+    val subtitleTracks: List<SubtitleTrack> = emptyList()
 ) {
     fun toStreamVariants(): List<StreamVariant> {
         val bestAudio = audioTracks.maxByOrNull { it.bandwidth }
@@ -104,6 +106,7 @@ object DashParser {
 
         val videoTracks = mutableListOf<DashTrack>()
         val audioTracks = mutableListOf<DashTrack>()
+        val subtitleTracks = mutableListOf<SubtitleTrack>()
 
         val periods = directChildren(root, "Period")
         for (period in periods) {
@@ -115,6 +118,7 @@ object DashParser {
                 val adaptationBase = directChildText(adaptation, "BaseURL")?.let { resolveUrl(periodBase, it) } ?: periodBase
                 val contentType = adaptation.getAttribute("contentType").ifBlank { null }
                 val adaptationMime = adaptation.getAttribute("mimeType").ifBlank { null }
+                val lang = adaptation.getAttribute("lang").ifBlank { "" }
                 val adaptationTemplate = parseSegmentTemplate(directChildren(adaptation, "SegmentTemplate").firstOrNull())
 
                 for (rep in directChildren(adaptation, "Representation")) {
@@ -126,6 +130,22 @@ object DashParser {
                     val codecs = rep.getAttribute("codecs").ifBlank { null }
                     val repMime = rep.getAttribute("mimeType").ifBlank { null } ?: adaptationMime
                     val repBase = directChildText(rep, "BaseURL")?.let { resolveUrl(adaptationBase, it) }
+
+                    val isTextSubtitle = contentType.equals("text", true) ||
+                        repMime?.contains("vtt", true) == true ||
+                        repMime?.contains("ttml", true) == true ||
+                        repMime?.contains("subrip", true) == true
+                    if (isTextSubtitle && !repBase.isNullOrBlank()) {
+                        subtitleTracks.add(
+                            SubtitleTrack(
+                                label = lang.uppercase().ifBlank { repId },
+                                languageCode = lang,
+                                url = repBase,
+                                mimeType = repMime ?: "text/vtt"
+                            )
+                        )
+                        continue
+                    }
 
                     val repTemplate = parseSegmentTemplate(directChildren(rep, "SegmentTemplate").firstOrNull())
                     val mergedTemplate = mergeTemplates(adaptationTemplate, repTemplate)
@@ -186,7 +206,8 @@ object DashParser {
             manifestUrl = manifestUrl,
             durationSec = durationSec,
             videoTracks = videoTracks,
-            audioTracks = audioTracks
+            audioTracks = audioTracks,
+            subtitleTracks = subtitleTracks.distinctBy { it.url }
         )
     }
 

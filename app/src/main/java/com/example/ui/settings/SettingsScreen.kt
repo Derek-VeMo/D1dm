@@ -352,6 +352,83 @@ fun SettingsScreen(
                         modifier = Modifier.testTag("settings_popups_switch")
                     )
                 }
+                HorizontalDivider()
+
+                var showCustomRules by remember { mutableStateOf(settings.customAdBlockRules.isNotBlank()) }
+                var customRulesInput by remember(settings.customAdBlockRules) {
+                    mutableStateOf(settings.customAdBlockRules)
+                }
+                var rulesReloadedNotice by remember { mutableStateOf(false) }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Reglas ABP/uBO locales", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Las listas de filtros permanecen en el dispositivo",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    TextButton(
+                        onClick = { showCustomRules = !showCustomRules },
+                        modifier = Modifier.testTag("settings_toggle_custom_rules_button")
+                    ) {
+                        Text(if (showCustomRules) "Ocultar" else "Editar")
+                    }
+                }
+
+                if (showCustomRules) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = customRulesInput,
+                            onValueChange = {
+                                customRulesInput = it
+                                rulesReloadedNotice = false
+                            },
+                            label = { Text("Reglas personalizadas (una por línea)") },
+                            placeholder = { Text("||anuncio.ejemplo^\$third-party\n@@||sitio.confiable^") },
+                            minLines = 3,
+                            maxLines = 6,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_custom_rules_input")
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    viewModel.saveAndReloadCustomRules(customRulesInput)
+                                    rulesReloadedNotice = true
+                                },
+                                modifier = Modifier.testTag("settings_reload_rules_button")
+                            ) {
+                                Text("Guardar y recargar motor")
+                            }
+                            if (customRulesInput.isNotBlank()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        customRulesInput = ""
+                                        viewModel.saveAndReloadCustomRules("")
+                                        rulesReloadedNotice = true
+                                    },
+                                    modifier = Modifier.testTag("settings_clear_rules_button")
+                                ) {
+                                    Text("Limpiar")
+                                }
+                            }
+                        }
+                        if (rulesReloadedNotice) {
+                            Text(
+                                text = "Motor de filtros recargado en caliente sin reiniciar.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                        }
+                    }
+                }
             }
         }
 

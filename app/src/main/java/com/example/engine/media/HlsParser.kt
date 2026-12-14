@@ -1,6 +1,8 @@
 package com.example.engine.media
 
+import com.example.domain.model.StreamFormat
 import com.example.domain.model.StreamVariant
+import com.example.domain.model.SubtitleTrack
 import java.net.URI
 
 class DrmProtectedStreamException(message: String) : Exception(message)
@@ -24,7 +26,8 @@ data class HlsMediaPlaylist(
 sealed interface HlsParseResult {
     data class Master(
         val masterUrl: String,
-        val variants: List<StreamVariant>
+        val variants: List<StreamVariant>,
+        val subtitles: List<SubtitleTrack> = emptyList()
     ) : HlsParseResult
 
     data class Media(
@@ -54,15 +57,47 @@ object HlsParser {
 
     private fun parseMasterPlaylist(masterUrl: String, lines: List<String>): HlsParseResult.Master {
         val audioGroups = mutableMapOf<String, String>()
+        val extraAudioVariants = mutableListOf<StreamVariant>()
+        val subtitles = mutableListOf<SubtitleTrack>()
         for (line in lines) {
             if (line.startsWith("#EXT-X-MEDIA:")) {
                 val attrs = parseAttributes(line.removePrefix("#EXT-X-MEDIA:"))
-                if (attrs["TYPE"].equals("AUDIO", ignoreCase = true)) {
+                val type = attrs["TYPE"]?.uppercase().orEmpty()
+                val uri = attrs["URI"]
+                if (type == "AUDIO" && !uri.isNullOrBlank()) {
+                    val resolvedAudio = resolveUrl(masterUrl, uri)
                     val groupId = attrs["GROUP-ID"]
-                    val uri = attrs["URI"]
-                    if (!groupId.isNullOrBlank() && !uri.isNullOrBlank()) {
-                        audioGroups[groupId] = resolveUrl(masterUrl, uri)
+                    if (!groupId.isNullOrBlank() && groupId !in audioGroups) {
+                        audioGroups[groupId] = resolvedAudio
                     }
+                    val lang = attrs["LANGUAGE"].orEmpty()
+                    val name = attrs["NAME"]?.takeIf { it.isNotBlank() } ?: lang.uppercase().ifBlank { "Audio" }
+                    extraAudioVariants.add(
+                        StreamVariant(
+                            label = "Audio · $name",
+                            url = resolvedAudio,
+                            bandwidth = 0L,
+                            width = 0,
+                            height = 0,
+                            codecs = "mp4a.40.2",
+                            isAudioOnly = true,
+                            audioUrl = resolvedAudio,
+                            formatOverride = StreamFormat.HLS,
+                            mimeType = "audio/mp4"
+                        )
+                    )
+                } else if (type == "SUBTITLES" && !uri.isNullOrBlank()) {
+                    val resolvedSub = resolveUrl(masterUrl, uri)
+                    val lang = attrs["LANGUAGE"].orEmpty()
+                    val name = attrs["NAME"]?.takeIf { it.isNotBlank() } ?: lang.uppercase().ifBlank { "Subtítulos" }
+                    subtitles.add(
+                        SubtitleTrack(
+                            label = name,
+                            languageCode = lang,
+                            url = resolvedSub,
+                            mimeType = "text/vtt"
+                        )
+                    )
                 }
             }
         }
@@ -113,10 +148,12 @@ object HlsParser {
             i++
         }
 
-        val sorted = variants.sortedWith(
-            compareByDescending<StreamVariant> { it.height }.thenByDescending { it.bandwidth }
+        val sorted = (variants + extraAudioVariants).sortedWith(
+            compareBy<StreamVariant> { it.isAudioOnly }
+                .thenByDescending { it.height }
+                .thenByDescending { it.bandwidth }
         )
-        return HlsParseResult.Master(masterUrl, sorted)
+        return HlsParseResult.Master(masterUrl, sorted, subtitles.distinctBy { it.url })
     }
 
     private fun parseMediaPlaylist(playlistUrl: String, lines: List<String>): HlsMediaPlaylist {

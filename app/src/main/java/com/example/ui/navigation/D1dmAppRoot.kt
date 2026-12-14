@@ -61,6 +61,7 @@ import com.example.ui.passwords.PasswordsViewModel
 import com.example.ui.settings.SettingsScreen
 import com.example.ui.settings.SettingsViewModel
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.Serializable
 
@@ -99,7 +100,8 @@ fun D1dmAppRoot(container: AppContainer) {
             mediaSniffer = container.mediaSniffer,
             hlsDashDownloader = container.hlsDashDownloader,
             segmentedDownloader = container.segmentedDownloader,
-            youTubeExtractor = container.youTubeExtractor
+            youTubeExtractor = container.youTubeExtractor,
+            passwordRepository = container.passwordRepository
         )
     )
     val downloadsViewModel: DownloadsViewModel = viewModel(
@@ -114,7 +116,8 @@ fun D1dmAppRoot(container: AppContainer) {
         factory = SettingsViewModel.factory(
             settingsRepository = container.settingsRepository,
             appUpdateManager = appUpdateManager,
-            storageCleanupManager = container.storageCleanupManager
+            storageCleanupManager = container.storageCleanupManager,
+            adBlocker = container.adBlocker
         )
     )
     val passwordsViewModel: PasswordsViewModel = viewModel(
@@ -132,6 +135,13 @@ fun D1dmAppRoot(container: AppContainer) {
     val updateState by appUpdateManager.state.collectAsStateWithLifecycle()
     val hasAvailableUpdate = updateState is AppUpdateState.Available ||
         updateState is AppUpdateState.ReadyToInstall
+
+    LaunchedEffect(container) {
+        val savedSettings = container.settingsRepository.settings.first()
+        if (savedSettings.customAdBlockRules.isNotBlank()) {
+            container.adBlocker.reloadRules(savedSettings.customAdBlockRules.lines())
+        }
+    }
 
     LaunchedEffect(appUpdateManager) {
         appUpdateManager.cleanupOldApks()
@@ -172,6 +182,15 @@ fun D1dmAppRoot(container: AppContainer) {
             },
             onLinkLongPressed = { linkUrl, linkText, imageUrl ->
                 browserViewModel.onLinkLongPressed(linkUrl, linkText, imageUrl)
+            },
+            onYouTubeBridgeState = { tabId, pageUrl, visitorData, playerJson, playerJsUrl ->
+                browserViewModel.onYouTubeBridgeState(tabId, pageUrl, visitorData, playerJson, playerJsUrl)
+            },
+            onLoginFormState = { tabId, pageUrl, hasLoginForm ->
+                browserViewModel.onLoginFormState(tabId, pageUrl, hasLoginForm)
+            },
+            onCredentialsSubmitted = { tabId, pageUrl, siteTitle, username, password ->
+                browserViewModel.onCredentialsSubmitted(tabId, pageUrl, siteTitle, username, password)
             },
             isAdBlockEnabled = { browserViewModel.adBlockEnabledFlag },
             isPopupBlockEnabled = { browserViewModel.blockPopupsFlag }

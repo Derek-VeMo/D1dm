@@ -28,8 +28,10 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
@@ -46,6 +48,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
@@ -65,12 +68,25 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.net.URI
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.Subtitles
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.ui.text.input.KeyboardType
+import com.example.engine.browser.BlockCategory
+import com.example.engine.browser.BlockedRequestLogEntry
+import com.example.engine.browser.TabShieldStats
 import com.example.domain.model.BookmarkItem
 import com.example.domain.model.BrowserTab
+import com.example.domain.model.DownloadContainer
 import com.example.domain.model.HistoryItem
 import com.example.domain.model.MediaCandidate
 import com.example.domain.model.StreamFormat
 import com.example.domain.model.StreamVariant
+import com.example.domain.model.SubtitleTrack
 import com.example.ui.components.Formatters
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -380,8 +396,18 @@ private fun EmptySheetMessage(text: String) {
 fun MediaDetectorSheet(
     candidates: List<MediaCandidate>,
     probingUrl: String?,
+    youTubeState: YouTubeUiState = YouTubeUiState.Idle,
+    onRetryYouTube: () -> Unit = {},
     onProbeCandidate: (MediaCandidate) -> Unit,
-    onDownloadCandidate: (MediaCandidate, StreamVariant?) -> Unit,
+    onDownloadCandidate: (
+        MediaCandidate,
+        StreamVariant?,
+        DownloadContainer?,
+        StreamVariant?,
+        Long?,
+        Long?
+    ) -> Unit,
+    onDownloadSubtitle: (MediaCandidate, SubtitleTrack) -> Unit = { _, _ -> },
     onClearAll: () -> Unit,
     onClearShortOrGifs: () -> Unit,
     onDismiss: () -> Unit
@@ -492,14 +518,91 @@ fun MediaDetectorSheet(
                 }
             }
 
-            if (displayed.isEmpty()) {
-                EmptySheetMessage(
-                    if (shortList.isNotEmpty()) {
-                        "Solo se detectaron clips cortos o bucles tipo GIF. Activa \"Clips / GIF\" arriba si deseas verlos, o reproduce el video principal."
-                    } else {
-                        "Reproduce un video o audio en la página para detectarlo automáticamente."
+            when (youTubeState) {
+                is YouTubeUiState.Extracting -> {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.5.dp)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Analizando video de YouTube...",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "Obteniendo calidades MP4 y pistas de audio M4A.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                     }
-                )
+                }
+                is YouTubeUiState.Failed -> {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f)
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "No se pudo extraer el video de YouTube",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                text = youTubeState.reason,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            FilledTonalButton(
+                                onClick = onRetryYouTube,
+                                modifier = Modifier.testTag("retry_youtube_extract_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("Reintentar extracción")
+                            }
+                        }
+                    }
+                }
+                else -> Unit
+            }
+
+            if (displayed.isEmpty()) {
+                if (youTubeState is YouTubeUiState.Idle || youTubeState is YouTubeUiState.Ready) {
+                    EmptySheetMessage(
+                        if (shortList.isNotEmpty()) {
+                            "Solo se detectaron clips cortos o bucles tipo GIF. Activa \"Clips / GIF\" arriba si deseas verlos, o reproduce el video principal."
+                        } else {
+                            "Reproduce un video o audio en la página para detectarlo automáticamente."
+                        }
+                    )
+                } else {
+                    Spacer(Modifier.height(12.dp))
+                }
             } else {
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -616,126 +719,279 @@ fun MediaDetectorSheet(
                                     }
                                 }
 
-                                if (probingUrl == item.url) {
-                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                                        Text(
-                                            text = "Analizando calidades y pistas de audio...",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary
+                                    val isAudioCandidate = item.mimeType.startsWith("audio/", ignoreCase = true)
+                                    var selectedContainer by remember(item.id) {
+                                        mutableStateOf(
+                                            if (isAudioCandidate) DownloadContainer.M4A else DownloadContainer.MP4
                                         )
-                                    }
-                                } else if (item.variants.isNotEmpty()) {
-                                    val videoVariants = remember(item.variants) {
-                                        item.variants.filterNot { it.isAudioOnly }
                                     }
                                     val audioVariants = remember(item.variants) {
                                         item.variants.filter { it.isAudioOnly }
                                     }
+                                    var selectedAudioTrack by remember(item.id, audioVariants) {
+                                        mutableStateOf(audioVariants.firstOrNull())
+                                    }
+                                    var showTrimControls by remember(item.id) { mutableStateOf(false) }
+                                    var trimStartText by remember(item.id) { mutableStateOf("") }
+                                    var trimEndText by remember(item.id) { mutableStateOf("") }
+                                    val parsedStartMs = remember(trimStartText) { parseMmSsToMs(trimStartText) }
+                                    val parsedEndMs = remember(trimEndText) { parseMmSsToMs(trimEndText) }
 
-                                    HorizontalDivider()
-
-                                    if (videoVariants.isNotEmpty()) {
-                                        Text(
-                                            text = "Descargar video:",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MaterialTheme.colorScheme.onSurface
-                                        )
+                                    if (!isAudioCandidate) {
                                         FlowRow(
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.fillMaxWidth()
                                         ) {
-                                            videoVariants.forEach { variant ->
-                                                AssistChip(
-                                                    onClick = {
-                                                        onDownloadCandidate(item, variant)
-                                                        onDismiss()
-                                                    },
-                                                    label = {
-                                                        Text(
-                                                            text = variant.label,
-                                                            fontWeight = FontWeight.Medium,
-                                                            maxLines = 1
-                                                        )
-                                                    },
-                                                    leadingIcon = {
-                                                        Icon(
-                                                            imageVector = Icons.Default.Videocam,
-                                                            contentDescription = null,
-                                                            tint = MaterialTheme.colorScheme.primary,
-                                                            modifier = Modifier.size(16.dp)
-                                                        )
-                                                    },
-                                                    colors = AssistChipDefaults.assistChipColors(
-                                                        containerColor = MaterialTheme.colorScheme.surface
-                                                    )
+                                            DownloadContainer.entries.forEach { container ->
+                                                FilterChip(
+                                                    selected = selectedContainer == container,
+                                                    onClick = { selectedContainer = container },
+                                                    label = { Text(container.label) },
+                                                    modifier = Modifier.testTag("container_${container.extension}_${item.id}")
                                                 )
                                             }
+                                            FilterChip(
+                                                selected = showTrimControls,
+                                                onClick = { showTrimControls = !showTrimControls },
+                                                label = { Text("Rango de tiempo") },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        imageVector = Icons.Default.ContentCut,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                },
+                                                modifier = Modifier.testTag("toggle_trim_${item.id}")
+                                            )
                                         }
                                     }
 
-                                    if (audioVariants.isNotEmpty()) {
+                                    if (showTrimControls) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            OutlinedTextField(
+                                                value = trimStartText,
+                                                onValueChange = { trimStartText = it },
+                                                label = { Text("Inicio (mm:ss)") },
+                                                placeholder = { Text("00:00") },
+                                                singleLine = true,
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag("trim_start_${item.id}")
+                                            )
+                                            OutlinedTextField(
+                                                value = trimEndText,
+                                                onValueChange = { trimEndText = it },
+                                                label = { Text("Fin (mm:ss)") },
+                                                placeholder = { Text("01:30") },
+                                                singleLine = true,
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag("trim_end_${item.id}")
+                                            )
+                                        }
+                                    }
+
+                                    if (audioVariants.size > 1 && selectedContainer == DownloadContainer.MP4) {
                                         Text(
-                                            text = "Solo música / audio:",
+                                            text = "Pista de audio:",
                                             style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.Bold,
+                                            fontWeight = FontWeight.SemiBold,
                                             color = MaterialTheme.colorScheme.secondary
                                         )
                                         FlowRow(
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
-                                            audioVariants.forEach { variant ->
-                                                AssistChip(
-                                                    onClick = {
-                                                        onDownloadCandidate(item, variant)
-                                                        onDismiss()
-                                                    },
-                                                    label = {
-                                                        Text(
-                                                            text = variant.label,
-                                                            fontWeight = FontWeight.Medium,
-                                                            maxLines = 1
-                                                        )
-                                                    },
-                                                    leadingIcon = {
-                                                        Icon(
-                                                            imageVector = Icons.Default.Audiotrack,
-                                                            contentDescription = null,
-                                                            tint = MaterialTheme.colorScheme.secondary,
-                                                            modifier = Modifier.size(16.dp)
-                                                        )
-                                                    },
-                                                    colors = AssistChipDefaults.assistChipColors(
-                                                        containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
-                                                    )
+                                            audioVariants.forEach { aud ->
+                                                FilterChip(
+                                                    selected = selectedAudioTrack?.url == aud.url,
+                                                    onClick = { selectedAudioTrack = aud },
+                                                    label = { Text(aud.label, maxLines = 1) }
                                                 )
                                             }
                                         }
                                     }
-                                } else {
-                                    Button(
-                                        onClick = {
-                                            onDownloadCandidate(item, null)
-                                            onDismiss()
-                                        },
-                                        shape = RoundedCornerShape(12.dp),
-                                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(44.dp)
-                                            .testTag("download_media_${item.id}")
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Download,
-                                            contentDescription = "Descargar multimedia",
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("Descargar ahora", maxLines = 1, softWrap = false)
+
+                                    if (probingUrl == item.url) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                            Text(
+                                                text = "Analizando calidades, pistas de audio y subtítulos...",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    } else if (item.variants.isNotEmpty()) {
+                                        val videoVariants = remember(item.variants) {
+                                            item.variants.filterNot { it.isAudioOnly }
+                                        }
+
+                                        HorizontalDivider()
+
+                                        if (videoVariants.isNotEmpty() && selectedContainer == DownloadContainer.MP4) {
+                                            Text(
+                                                text = "Descargar video (${selectedContainer.extension.uppercase()}):",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            FlowRow(
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                videoVariants.forEach { variant ->
+                                                    AssistChip(
+                                                        onClick = {
+                                                            onDownloadCandidate(
+                                                                item,
+                                                                variant,
+                                                                selectedContainer,
+                                                                selectedAudioTrack,
+                                                                parsedStartMs,
+                                                                parsedEndMs
+                                                            )
+                                                            onDismiss()
+                                                        },
+                                                        label = {
+                                                            Text(
+                                                                text = variant.label,
+                                                                fontWeight = FontWeight.Medium,
+                                                                maxLines = 1
+                                                            )
+                                                        },
+                                                        leadingIcon = {
+                                                            Icon(
+                                                                imageVector = Icons.Default.Videocam,
+                                                                contentDescription = null,
+                                                                tint = MaterialTheme.colorScheme.primary,
+                                                                modifier = Modifier.size(16.dp)
+                                                            )
+                                                        },
+                                                        colors = AssistChipDefaults.assistChipColors(
+                                                            containerColor = MaterialTheme.colorScheme.surface
+                                                        )
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        if (audioVariants.isNotEmpty() || selectedContainer == DownloadContainer.M4A) {
+                                            Text(
+                                                text = "Solo música / audio (M4A):",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.secondary
+                                            )
+                                            FlowRow(
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                val audioChoices = if (audioVariants.isNotEmpty()) audioVariants else listOfNotNull(videoVariants.firstOrNull())
+                                                audioChoices.forEach { variant ->
+                                                    AssistChip(
+                                                        onClick = {
+                                                            onDownloadCandidate(
+                                                                item,
+                                                                variant,
+                                                                DownloadContainer.M4A,
+                                                                if (variant.isAudioOnly) variant else selectedAudioTrack,
+                                                                parsedStartMs,
+                                                                parsedEndMs
+                                                            )
+                                                            onDismiss()
+                                                        },
+                                                        label = {
+                                                            Text(
+                                                                text = if (variant.isAudioOnly) variant.label else "Extraer audio M4A",
+                                                                fontWeight = FontWeight.Medium,
+                                                                maxLines = 1
+                                                            )
+                                                        },
+                                                        leadingIcon = {
+                                                            Icon(
+                                                                imageVector = Icons.Default.Audiotrack,
+                                                                contentDescription = null,
+                                                                tint = MaterialTheme.colorScheme.secondary,
+                                                                modifier = Modifier.size(16.dp)
+                                                            )
+                                                        },
+                                                        colors = AssistChipDefaults.assistChipColors(
+                                                            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+                                                        )
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        Button(
+                                            onClick = {
+                                                onDownloadCandidate(
+                                                    item,
+                                                    null,
+                                                    selectedContainer,
+                                                    null,
+                                                    parsedStartMs,
+                                                    parsedEndMs
+                                                )
+                                                onDismiss()
+                                            },
+                                            shape = RoundedCornerShape(12.dp),
+                                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(48.dp)
+                                                .testTag("download_media_${item.id}")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Download,
+                                                contentDescription = "Descargar multimedia",
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(
+                                                text = if (selectedContainer == DownloadContainer.M4A) "Descargar audio M4A" else "Descargar ahora",
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        }
                                     }
-                                }
+
+                                    if (item.subtitles.isNotEmpty()) {
+                                        HorizontalDivider()
+                                        Text(
+                                            text = "Subtítulos (VTT / SRT):",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            item.subtitles.take(8).forEach { sub ->
+                                                AssistChip(
+                                                    onClick = {
+                                                        onDownloadSubtitle(item, sub)
+                                                        onDismiss()
+                                                    },
+                                                    label = { Text(sub.label, maxLines = 1) },
+                                                    leadingIcon = {
+                                                        Icon(
+                                                            imageVector = Icons.Default.Subtitles,
+                                                            contentDescription = null,
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
                             }
                         }
                     }
@@ -744,3 +1000,288 @@ fun MediaDetectorSheet(
         }
     }
 }
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun ShieldConsoleSheet(
+    currentHost: String?,
+    isDomainPaused: Boolean,
+    isIncognito: Boolean,
+    tabStats: TabShieldStats,
+    logs: List<BlockedRequestLogEntry>,
+    onToggleDomainPause: () -> Unit,
+    onClearLogs: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var selectedCategory by remember { mutableStateOf<BlockCategory?>(null) }
+    var sortByCause by remember { mutableStateOf(false) }
+    val filteredLogs = remember(logs, selectedCategory, sortByCause) {
+        val base = if (selectedCategory == null) logs else logs.filter { it.category == selectedCategory }
+        if (sortByCause) {
+            base.sortedWith(compareBy<BlockedRequestLogEntry> { it.category.ordinal }.thenBy { it.matchedRule })
+        } else {
+            base
+        }
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Shield,
+                    contentDescription = null,
+                    tint = if (isDomainPaused) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Escudo D1dm & Consola",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = buildString {
+                            append(currentHost ?: "Navegación")
+                            if (isIncognito) append(" • Sesión privada aislada")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (logs.isNotEmpty()) {
+                    TextButton(
+                        onClick = onClearLogs,
+                        modifier = Modifier.testTag("shield_clear_logs_button")
+                    ) {
+                        Text("Limpiar")
+                    }
+                }
+            }
+
+            if (!currentHost.isNullOrBlank()) {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (isDomainPaused) {
+                            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+                        } else {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                        }
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (isDomainPaused) "Escudo pausado en este sitio" else "Escudo activo en este sitio",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (isDomainPaused) {
+                                    "Se permiten anuncios, pop-ups y scripts en $currentHost"
+                                } else {
+                                    "Bloqueo de red, scriptlets, YouTube y pop-ups activos"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = !isDomainPaused,
+                            onCheckedChange = { onToggleDomainPause() },
+                            modifier = Modifier.testTag("shield_domain_pause_switch")
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ShieldMetricCard(
+                    label = "Anuncios",
+                    count = tabStats.blockedAds,
+                    modifier = Modifier.weight(1f)
+                )
+                ShieldMetricCard(
+                    label = "Pop-ups",
+                    count = tabStats.blockedPopups,
+                    modifier = Modifier.weight(1f)
+                )
+                ShieldMetricCard(
+                    label = "Rastreo URL",
+                    count = tabStats.strippedParams,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                FilterChip(
+                    selected = selectedCategory == null,
+                    onClick = { selectedCategory = null },
+                    label = { Text("Todos (${logs.size})") }
+                )
+                FilterChip(
+                    selected = sortByCause,
+                    onClick = { sortByCause = !sortByCause },
+                    label = { Text("Ordenar por causa") },
+                    modifier = Modifier.testTag("shield_sort_by_cause_chip")
+                )
+                BlockCategory.entries.forEach { cat ->
+                    val count = logs.count { it.category == cat }
+                    if (count > 0) {
+                        FilterChip(
+                            selected = selectedCategory == cat,
+                            onClick = { selectedCategory = if (selectedCategory == cat) null else cat },
+                            label = { Text("${cat.label} ($count)") }
+                        )
+                    }
+                }
+            }
+
+            if (filteredLogs.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (isDomainPaused) {
+                            "Escudo pausado en este dominio."
+                        } else {
+                            "Sin peticiones bloqueadas en esta pestaña todavía."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(bottom = 24.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                        .testTag("shield_console_list")
+                ) {
+                    items(filteredLogs, key = { it.id }) { entry ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "${entry.category.label} • ${entry.resourceType.label}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        text = entry.matchedRule,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.secondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Text(
+                                    text = entry.requestUrl,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShieldMetricCard(
+    label: String,
+    count: Int,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = count.toString(),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+private fun parseMmSsToMs(input: String): Long? {
+    val clean = input.trim()
+    if (clean.isBlank()) return null
+    val parts = clean.split(':')
+    return when (parts.size) {
+        1 -> parts[0].toLongOrNull()?.takeIf { it >= 0L }?.times(1000L)
+        2 -> {
+            val min = parts[0].toLongOrNull() ?: return null
+            val sec = parts[1].toLongOrNull() ?: return null
+            if (min < 0L || sec < 0L) null else (min * 60L + sec) * 1000L
+        }
+        3 -> {
+            val hrs = parts[0].toLongOrNull() ?: return null
+            val min = parts[1].toLongOrNull() ?: return null
+            val sec = parts[2].toLongOrNull() ?: return null
+            if (hrs < 0L || min < 0L || sec < 0L) null else (hrs * 3600L + min * 60L + sec) * 1000L
+        }
+        else -> null
+    }
+}
+

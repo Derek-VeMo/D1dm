@@ -30,6 +30,7 @@ class SettingsDataStore(private val context: Context) {
         val BLOCK_POPUPS = booleanPreferencesKey("block_popups")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val GITHUB_TOKEN = stringPreferencesKey("github_token")
+        val CUSTOM_ADBLOCK_RULES = stringPreferencesKey("custom_adblock_rules")
     }
 
     val settings: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -42,7 +43,8 @@ class SettingsDataStore(private val context: Context) {
             adBlockEnabled = prefs[Keys.ADBLOCK_ENABLED] ?: true,
             blockPopups = prefs[Keys.BLOCK_POPUPS] ?: true,
             themeMode = ThemeMode.fromId(prefs[Keys.THEME_MODE]),
-            githubToken = prefs[Keys.GITHUB_TOKEN].orEmpty()
+            githubToken = prefs[Keys.GITHUB_TOKEN].orEmpty(),
+            customAdBlockRules = prefs[Keys.CUSTOM_ADBLOCK_RULES].orEmpty()
         )
     }
 
@@ -80,5 +82,9 @@ class SettingsDataStore(private val context: Context) {
 
     suspend fun setGithubToken(token: String) {
         context.settingsDataStore.edit { it[Keys.GITHUB_TOKEN] = token.trim() }
+    }
+
+    suspend fun setCustomAdBlockRules(rules: String) {
+        context.settingsDataStore.edit { it[Keys.CUSTOM_ADBLOCK_RULES] = rules }
     }
 }

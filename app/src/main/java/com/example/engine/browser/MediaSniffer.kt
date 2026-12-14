@@ -1,13 +1,14 @@
 package com.example.engine.browser
 
-import com.example.core.network.CookieBridge
 import com.example.core.storage.FileTypeClassifier
 import com.example.domain.model.MediaCandidate
 import com.example.domain.model.StreamFormat
+import com.example.engine.media.YouTubeExtractor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import org.json.JSONObject
 import java.util.Locale
 
 class MediaSniffer(
@@ -63,6 +64,24 @@ class MediaSniffer(
         _candidatesByTab.update { it - tabId }
     }
 
+    /**
+     * Clears detected media when main-frame URL changes, while preserving an extracted YouTube
+     * candidate if the navigation is simply a redirect or SPA update for the SAME videoId.
+     */
+    fun clearTabForNavigation(tabId: String, nextPageUrl: String) {
+        val nextVideoId = YouTubeExtractor.extractVideoId(nextPageUrl)
+        _candidatesByTab.update { current ->
+            val existing = current[tabId].orEmpty()
+            if (nextVideoId != null) {
+                val keepYt = existing.filter { it.id == "${tabId}_yt_$nextVideoId" }
+                if (keepYt.isNotEmpty()) {
+                    return@update current + (tabId to keepYt)
+                }
+            }
+            current - tabId
+        }
+    }
+
     fun clearShortOrGif(tabId: String) {
         _candidatesByTab.update { current ->
             val filtered = current[tabId].orEmpty().filterNot { it.isShortOrGif }
@@ -72,6 +91,10 @@ class MediaSniffer(
 
     fun registerExtractedCandidate(tabId: String, candidate: MediaCandidate) {
         upsertCandidate(tabId, candidate, hasPlaybackState = true)
+    }
+
+    fun hasYouTubeCandidate(tabId: String, videoId: String): Boolean {
+        return _candidatesByTab.value[tabId].orEmpty().any { it.id == "${tabId}_yt_$videoId" }
     }
 
     fun inspectRequestUrl(
@@ -222,7 +245,7 @@ class MediaSniffer(
         var resultCandidate = incoming
         _candidatesByTab.update { current ->
             val existingList = current[tabId].orEmpty()
-            val existing = existingList.firstOrNull { it.url == incoming.url }
+            val existing = existingList.firstOrNull { it.url == incoming.url || (incoming.id.contains("_yt_") && it.id == incoming.id) }
             val merged = if (existing != null) {
                 val resolvedShortOrGif = if (incoming.format != StreamFormat.DIRECT || incoming.durationSec >= 12.0) {
                     incoming.isShortOrGif
@@ -235,20 +258,23 @@ class MediaSniffer(
                     else -> existing.isPlaying
                 }
                 existing.copy(
+                    url = incoming.url,
                     title = if (incoming.title.isNotBlank() && !incoming.title.startsWith("media_d1dm")) incoming.title else existing.title,
                     mimeType = if (existing.mimeType.isBlank()) incoming.mimeType else existing.mimeType,
                     sizeBytes = maxOf(existing.sizeBytes, incoming.sizeBytes),
+                    variants = if (incoming.variants.isNotEmpty()) incoming.variants else existing.variants,
                     durationSec = if (incoming.durationSec > 0.0) incoming.durationSec else existing.durationSec,
                     width = if (incoming.width > 0) incoming.width else existing.width,
                     height = if (incoming.height > 0) incoming.height else existing.height,
                     isPlaying = resolvedPlaying,
-                    isShortOrGif = resolvedShortOrGif
+                    isShortOrGif = resolvedShortOrGif,
+                    author = incoming.author.ifBlank { existing.author }
                 )
             } else {
                 incoming
             }
             resultCandidate = merged
-            val sorted = (listOf(merged) + existingList.filterNot { it.url == incoming.url })
+            val sorted = (listOf(merged) + existingList.filterNot { it.url == incoming.url || it.id == merged.id })
                 .sortedWith(candidateComparator())
             val mainCapped = sorted.filterNot { it.isShortOrGif }.take(25)
             val shortCapped = sorted.filter { it.isShortOrGif }.take(10)
@@ -259,6 +285,7 @@ class MediaSniffer(
 
     private fun candidateComparator(): Comparator<MediaCandidate> =
         compareBy<MediaCandidate> { it.isShortOrGif }
+            .thenByDescending { it.id.contains("_yt_") }
             .thenByDescending { it.isPlaying }
             .thenByDescending { it.format != StreamFormat.DIRECT }
             .thenByDescending { it.sizeBytes }
@@ -305,6 +332,7 @@ class MediaSniffer(
 
 object JsBridgeScripts {
     const val BRIDGE_NAME = "D1dmMediaBridge"
+    const val PASSWORD_BRIDGE_NAME = "D1dmPasswordBridge"
 
     val MEDIA_DETECTOR_JS = """
         (function() {
@@ -379,6 +407,7 @@ object JsBridgeScripts {
                 document.addEventListener('playing', onMediaEvt(true), true);
                 document.addEventListener('pause', onMediaEvt(false), true);
                 document.addEventListener('loadedmetadata', onMediaEvt(false), true);
+                document.addEventListener('canplay', onMediaEvt(false), true);
 
                 var mediaRe = /\.(m3u8|mpd|mp4|m4a|mp3|webm)(\?|#|$)/i;
                 var origFetch = window.fetch;
@@ -406,6 +435,296 @@ object JsBridgeScripts {
         })();
     """.trimIndent()
 
+    val YOUTUBE_SPA_HOOK_JS = """
+        (function() {
+            var host = (location.hostname || '').toLowerCase();
+            if (host.indexOf('youtube.com') === -1 && host.indexOf('youtu.be') === -1) return;
+
+            function emitYouTubeSnapshot() {
+                try {
+                    var href = location.href || '';
+                    var visitor = '';
+                    var jsUrl = '';
+                    if (window.ytcfg && window.ytcfg.data_) {
+                        visitor = window.ytcfg.data_.VISITOR_DATA || '';
+                        jsUrl = window.ytcfg.data_.PLAYER_JS_URL || '';
+                    }
+                    if (!jsUrl && window.ytplayer && window.ytplayer.web_player_context_config) {
+                        jsUrl = window.ytplayer.web_player_context_config.jsUrl || '';
+                    }
+                    if (jsUrl && jsUrl.indexOf('/') === 0) {
+                        jsUrl = 'https://www.youtube.com' + jsUrl;
+                    }
+                    var playerResp = null;
+                    var mp = document.getElementById('movie_player');
+                    if (mp && typeof mp.getPlayerResponse === 'function') {
+                        playerResp = mp.getPlayerResponse();
+                    }
+                    if (!playerResp && window.ytInitialPlayerResponse) {
+                        playerResp = window.ytInitialPlayerResponse;
+                    }
+                    var respJson = '';
+                    if (playerResp && playerResp.streamingData) {
+                        respJson = JSON.stringify(playerResp);
+                    }
+                    var sig = href + '|' + (respJson ? respJson.length : 0);
+                    if (window.__d1dmLastYtSig === sig) return;
+                    window.__d1dmLastYtSig = sig;
+                    window.$BRIDGE_NAME.onYouTubeState(href, visitor, respJson, jsUrl);
+                } catch (e) {}
+            }
+
+            window.__d1dmEmitYouTubeSnapshot = emitYouTubeSnapshot;
+
+            if (!window.__d1dmYtHooked) {
+                window.__d1dmYtHooked = true;
+                var notifyDelayed = function() {
+                    setTimeout(emitYouTubeSnapshot, 180);
+                    setTimeout(emitYouTubeSnapshot, 900);
+                };
+                var wrapHistory = function(fnName) {
+                    var orig = history[fnName];
+                    if (typeof orig === 'function') {
+                        history[fnName] = function() {
+                            var res = orig.apply(this, arguments);
+                            notifyDelayed();
+                            return res;
+                        };
+                    }
+                };
+                wrapHistory('pushState');
+                wrapHistory('replaceState');
+                window.addEventListener('popstate', notifyDelayed);
+                window.addEventListener('yt-navigate-finish', notifyDelayed);
+                document.addEventListener('yt-navigate-finish', notifyDelayed);
+                document.addEventListener('play', function(e) {
+                    if (e && e.target && e.target.tagName === 'VIDEO') {
+                        emitYouTubeSnapshot();
+                    }
+                }, true);
+            }
+            emitYouTubeSnapshot();
+        })();
+    """.trimIndent()
+
+    val PASSWORD_AUTOFILL_JS = """
+        (function() {
+            function isVisible(el) {
+                if (!el || el.disabled || el.readOnly) return false;
+                var style = window.getComputedStyle(el);
+                if (!style || style.display === 'none' || style.visibility === 'hidden') return false;
+                var rect = el.getBoundingClientRect();
+                return rect.width > 0 && rect.height > 0;
+            }
+
+            function findUsernameForPassword(passEl) {
+                var scope = (passEl && passEl.form) || document;
+                var inputs = scope.querySelectorAll('input');
+                var candidate = null;
+                for (var i = 0; i < inputs.length; i++) {
+                    var inp = inputs[i];
+                    if (inp === passEl) break;
+                    var type = (inp.type || 'text').toLowerCase();
+                    if (type === 'text' || type === 'email' || type === 'tel') {
+                        if (isVisible(inp) || (inp.value && inp.value.trim().length > 0)) {
+                            candidate = inp;
+                        }
+                    }
+                }
+                if (!candidate && scope !== document) {
+                    var docInputs = document.querySelectorAll('input[type="email"], input[autocomplete*="username"], input[name*="user"], input[name*="email"], input[name*="login"], input[type="text"]');
+                    for (var j = 0; j < docInputs.length; j++) {
+                        if (isVisible(docInputs[j]) || (docInputs[j].value && docInputs[j].value.trim().length > 0)) {
+                            candidate = docInputs[j];
+                            break;
+                        }
+                    }
+                }
+                return candidate;
+            }
+
+            function scanLoginForms() {
+                try {
+                    var passFields = document.querySelectorAll('input[type="password"]');
+                    var hasLogin = false;
+                    for (var i = 0; i < passFields.length; i++) {
+                        if (isVisible(passFields[i])) {
+                            hasLogin = true;
+                            break;
+                        }
+                    }
+                    window.$PASSWORD_BRIDGE_NAME.onLoginFormState(location.href || '', hasLogin);
+                } catch (e) {}
+            }
+
+            function captureCredentialsFromContainer(container) {
+                try {
+                    var root = container || document;
+                    var passEl = root.querySelector('input[type="password"]');
+                    if (!passEl || !passEl.value) {
+                        var allPass = document.querySelectorAll('input[type="password"]');
+                        for (var i = 0; i < allPass.length; i++) {
+                            if (allPass[i].value && allPass[i].value.length > 0) {
+                                passEl = allPass[i];
+                                break;
+                            }
+                        }
+                    }
+                    if (!passEl || !passEl.value || passEl.value.length === 0) return;
+                    var userEl = findUsernameForPassword(passEl);
+                    var username = userEl ? (userEl.value || '').trim() : '';
+                    var password = passEl.value || '';
+                    if (password.length > 0) {
+                        window.__d1dmPendingCreds = {
+                            url: location.href || '',
+                            title: document.title || '',
+                            username: username,
+                            password: password,
+                            ts: Date.now()
+                        };
+                    }
+                } catch (e) {}
+            }
+
+            function flushPendingCredentials() {
+                var c = window.__d1dmPendingCreds;
+                if (!c || !c.password) return;
+                window.__d1dmPendingCreds = null;
+                try {
+                    window.$PASSWORD_BRIDGE_NAME.onCredentialsSubmitted(
+                        c.url || location.href || '',
+                        c.title || document.title || '',
+                        c.username || '',
+                        c.password
+                    );
+                } catch (e) {}
+            }
+
+            if (!window.__d1dmPwHooked) {
+                window.__d1dmPwHooked = true;
+
+                document.addEventListener('submit', function(e) {
+                    captureCredentialsFromContainer(e.target);
+                    flushPendingCredentials();
+                }, true);
+
+                document.addEventListener('input', function(e) {
+                    var t = e.target;
+                    if (t && t.tagName === 'INPUT') {
+                        var type = (t.type || '').toLowerCase();
+                        if (type === 'password' || type === 'email' || type === 'text') {
+                            captureCredentialsFromContainer(t.form || document);
+                        }
+                    }
+                }, true);
+
+                document.addEventListener('click', function(e) {
+                    var btn = e.target && e.target.closest && e.target.closest('button, input[type="submit"], [role="button"]');
+                    if (btn) {
+                        captureCredentialsFromContainer(btn.form || document);
+                        if (window.__d1dmPendingCreds && window.__d1dmPendingCreds.password) {
+                            setTimeout(flushPendingCredentials, 350);
+                        }
+                    }
+                }, true);
+
+                document.addEventListener('keydown', function(e) {
+                    if (e.key === 'Enter' && e.target && e.target.tagName === 'INPUT') {
+                        captureCredentialsFromContainer(e.target.form || document);
+                        if (window.__d1dmPendingCreds && window.__d1dmPendingCreds.password) {
+                            setTimeout(flushPendingCredentials, 350);
+                        }
+                    }
+                }, true);
+
+                document.addEventListener('focusin', function(e) {
+                    var t = e.target;
+                    if (t && t.tagName === 'INPUT') {
+                        var type = (t.type || 'text').toLowerCase();
+                        if (type === 'password' || type === 'email' || type === 'text') {
+                            scanLoginForms();
+                        }
+                    }
+                }, true);
+
+                if (window.MutationObserver) {
+                    var pwTimer = null;
+                    var obs = new MutationObserver(function() {
+                        if (pwTimer) return;
+                        pwTimer = setTimeout(function() {
+                            pwTimer = null;
+                            scanLoginForms();
+                        }, 450);
+                    });
+                    var rootNode = document.documentElement || document.body;
+                    if (rootNode) obs.observe(rootNode, { childList: true, subtree: true });
+                }
+            }
+
+            scanLoginForms();
+        })();
+    """.trimIndent()
+
+    fun buildFillCredentialsJs(username: String, password: String): String {
+        val userJson = JSONObject.quote(username)
+        val passJson = JSONObject.quote(password)
+        return """
+            (function() {
+                var userVal = $userJson;
+                var passVal = $passJson;
+                function setNativeValue(el, value) {
+                    if (!el) return;
+                    var proto = window.HTMLInputElement && window.HTMLInputElement.prototype;
+                    var desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+                    if (desc && desc.set) {
+                        desc.set.call(el, value);
+                    } else {
+                        el.value = value;
+                    }
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+                function isVis(el) {
+                    if (!el || el.disabled || el.readOnly) return false;
+                    var s = window.getComputedStyle(el);
+                    if (!s || s.display === 'none' || s.visibility === 'hidden') return false;
+                    var r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                }
+                var passFields = document.querySelectorAll('input[type="password"]');
+                var targetPass = null;
+                for (var i = 0; i < passFields.length; i++) {
+                    if (isVis(passFields[i])) {
+                        targetPass = passFields[i];
+                        break;
+                    }
+                }
+                var targetUser = null;
+                var scope = (targetPass && targetPass.form) || document;
+                var inputs = scope.querySelectorAll('input');
+                for (var j = 0; j < inputs.length; j++) {
+                    var inp = inputs[j];
+                    if (targetPass && inp === targetPass) break;
+                    var t = (inp.type || 'text').toLowerCase();
+                    if ((t === 'email' || t === 'text' || t === 'tel') && isVis(inp)) {
+                        targetUser = inp;
+                    }
+                }
+                if (!targetUser) {
+                    var fallbacks = document.querySelectorAll('input[type="email"], input[autocomplete*="username"], input[name*="user"], input[name*="email"], input[name*="login"], input[type="text"]');
+                    for (var k = 0; k < fallbacks.length; k++) {
+                        if (isVis(fallbacks[k])) {
+                            targetUser = fallbacks[k];
+                            break;
+                        }
+                    }
+                }
+                if (targetUser && userVal) setNativeValue(targetUser, userVal);
+                if (targetPass && passVal) setNativeValue(targetPass, passVal);
+            })();
+        """.trimIndent()
+    }
+
     val STEALTH_JS = """
         (function() {
             try {
@@ -428,6 +747,130 @@ object JsBridgeScripts {
                         return origIsSupported(mime);
                     };
                 }
+            } catch (e) {}
+        })();
+    """.trimIndent()
+
+    val MOBILE_LAYOUT_GUARD_JS = """
+        (function() {
+            try {
+                if (!document.getElementById('__d1dm_mobile_fit')) {
+                    var st = document.createElement('style');
+                    st.id = '__d1dm_mobile_fit';
+                    st.textContent =
+                        'html { max-width: 100% !important; min-width: 0 !important; overflow-x: hidden !important; overflow-x: clip !important; overscroll-behavior-x: contain !important; }' +
+                        'body { max-width: 100% !important; min-width: 0 !important; overflow-x: hidden !important; overflow-x: clip !important; box-sizing: border-box !important; }';
+                    var hostNode = document.head || document.documentElement;
+                    if (hostNode) hostNode.appendChild(st);
+                }
+
+                function fixViewportMeta() {
+                    var metas = document.querySelectorAll('meta[name="viewport" i]');
+                    for (var i = 0; i < metas.length; i++) {
+                        var content = metas[i].getAttribute('content') || '';
+                        var widthMatch = content.match(/width\s*=\s*(\d+)/i);
+                        if (widthMatch && parseInt(widthMatch[1], 10) > 500) {
+                            metas[i].setAttribute('content', 'width=device-width, initial-scale=1');
+                        }
+                    }
+                }
+
+                function isUnzoomed() {
+                    return !window.visualViewport || window.visualViewport.scale <= 1.02;
+                }
+
+                function snapHorizontalDrift() {
+                    if (!isUnzoomed()) return;
+                    if (window.scrollX !== 0 || (document.documentElement && document.documentElement.scrollLeft !== 0) || (document.body && document.body.scrollLeft !== 0)) {
+                        window.scrollTo(0, window.scrollY);
+                        if (document.documentElement) document.documentElement.scrollLeft = 0;
+                        if (document.body) document.body.scrollLeft = 0;
+                    }
+                }
+
+                function hasScrollableOrClippedAncestor(el) {
+                    var p = el.parentElement;
+                    while (p && p !== document.body && p !== document.documentElement) {
+                        var pcs = window.getComputedStyle(p);
+                        var ox = pcs ? pcs.overflowX : '';
+                        if (ox === 'auto' || ox === 'scroll' || ox === 'hidden' || ox === 'clip') return true;
+                        p = p.parentElement;
+                    }
+                    return false;
+                }
+
+                function clampOverflowingNodes() {
+                    if (!isUnzoomed()) return;
+                    fixViewportMeta();
+                    snapHorizontalDrift();
+                    var vw = document.documentElement ? document.documentElement.clientWidth : window.innerWidth;
+                    if (!vw || !document.documentElement) return;
+                    if (document.documentElement.scrollWidth <= vw + 2) return;
+
+                    var candidates = document.querySelectorAll('body > *, main, section, article, header, footer, nav, form, table, pre, iframe, div');
+                    var clamped = 0;
+                    for (var i = 0; i < candidates.length && i < 160 && clamped < 24; i++) {
+                        var el = candidates[i];
+                        if (!el || el.__d1dmFitDone) continue;
+                        var tag = el.tagName;
+                        if (tag === 'CANVAS' || tag === 'SVG' || tag === 'VIDEO' || tag === 'AUDIO') continue;
+                        var r = el.getBoundingClientRect();
+                        if (r.width <= vw + 2 && r.right <= vw + 2 && r.left >= -2) continue;
+                        if (hasScrollableOrClippedAncestor(el)) continue;
+
+                        var cs = window.getComputedStyle(el);
+                        if (!cs || cs.overflowX === 'auto' || cs.overflowX === 'scroll') continue;
+
+                        el.__d1dmFitDone = true;
+                        clamped++;
+                        if (tag === 'TABLE' || tag === 'PRE') {
+                            el.style.setProperty('display', 'block', 'important');
+                            el.style.setProperty('max-width', '100%', 'important');
+                            el.style.setProperty('overflow-x', 'auto', 'important');
+                            el.style.setProperty('box-sizing', 'border-box', 'important');
+                        } else {
+                            el.style.setProperty('max-width', '100%', 'important');
+                            el.style.setProperty('box-sizing', 'border-box', 'important');
+                            if (el.getBoundingClientRect().width > vw + 2) {
+                                el.style.setProperty('overflow-x', 'clip', 'important');
+                            }
+                        }
+                    }
+                    snapHorizontalDrift();
+                }
+
+                window.__d1dmClampMobileLayout = clampOverflowingNodes;
+
+                if (!window.__d1dmMobileGuardInit) {
+                    window.__d1dmMobileGuardInit = true;
+                    var rafPending = false;
+                    var scheduleSnap = function() {
+                        if (rafPending) return;
+                        rafPending = true;
+                        requestAnimationFrame(function() {
+                            rafPending = false;
+                            snapHorizontalDrift();
+                        });
+                    };
+                    window.addEventListener('scroll', scheduleSnap, { passive: true });
+                    window.addEventListener('resize', function() {
+                        setTimeout(clampOverflowingNodes, 80);
+                    }, { passive: true });
+                    document.addEventListener('DOMContentLoaded', clampOverflowingNodes);
+                }
+
+                clampOverflowingNodes();
+                setTimeout(clampOverflowingNodes, 450);
+                setTimeout(clampOverflowingNodes, 1500);
+            } catch (e) {}
+        })();
+    """.trimIndent()
+
+    val REMOVE_MOBILE_LAYOUT_GUARD_JS = """
+        (function() {
+            try {
+                var st = document.getElementById('__d1dm_mobile_fit');
+                if (st && st.parentNode) st.parentNode.removeChild(st);
             } catch (e) {}
         })();
     """.trimIndent()

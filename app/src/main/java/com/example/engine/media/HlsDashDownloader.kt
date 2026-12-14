@@ -21,6 +21,7 @@ import com.example.domain.model.DownloadStatus
 import com.example.domain.model.DownloadTask
 import com.example.domain.model.StreamFormat
 import com.example.domain.model.StreamVariant
+import com.example.domain.model.SubtitleTrack
 import com.example.engine.download.DownloadPausedException
 import com.example.engine.download.StreamDownloadDelegate
 import kotlinx.coroutines.Dispatchers
@@ -44,31 +45,45 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.ceil
 
+data class StreamProbeResult(
+    val variants: List<StreamVariant>,
+    val subtitles: List<SubtitleTrack> = emptyList()
+)
+
 class HlsDashDownloader(
     private val context: Context,
     private val okHttpClient: OkHttpClient,
     private val storageManager: ScopedStorageManager
 ) : StreamDownloadDelegate {
 
-    suspend fun probeVariants(
+    suspend fun probeDetails(
         url: String,
         format: StreamFormat,
         headers: Map<String, String>
-    ): List<StreamVariant> = withContext(Dispatchers.IO) {
+    ): StreamProbeResult = withContext(Dispatchers.IO) {
         runCatching {
             val body = fetchText(url, headers)
             when (format) {
                 StreamFormat.HLS -> {
                     when (val parsed = HlsParser.parse(url, body)) {
-                        is HlsParseResult.Master -> parsed.variants
-                        is HlsParseResult.Media -> emptyList()
+                        is HlsParseResult.Master -> StreamProbeResult(parsed.variants, parsed.subtitles)
+                        is HlsParseResult.Media -> StreamProbeResult(emptyList())
                     }
                 }
-                StreamFormat.DASH -> DashParser.parse(url, body).toStreamVariants()
-                StreamFormat.DIRECT, StreamFormat.DUAL_MP4 -> emptyList()
+                StreamFormat.DASH -> {
+                    val manifest = DashParser.parse(url, body)
+                    StreamProbeResult(manifest.toStreamVariants(), manifest.subtitleTracks)
+                }
+                StreamFormat.DIRECT, StreamFormat.DUAL_MP4 -> StreamProbeResult(emptyList())
             }
-        }.getOrDefault(emptyList())
+        }.getOrDefault(StreamProbeResult(emptyList()))
     }
+
+    suspend fun probeVariants(
+        url: String,
+        format: StreamFormat,
+        headers: Map<String, String>
+    ): List<StreamVariant> = probeDetails(url, format, headers).variants
 
     override suspend fun downloadStream(
         task: DownloadTask,
@@ -79,15 +94,24 @@ class HlsDashDownloader(
         onProgress: suspend (downloadedBytes: Long, totalBytes: Long, speedBps: Long) -> Unit
     ): File = withContext(Dispatchers.IO) {
         val workDir = storageManager.getTempStreamDir(task.id)
-        val outputMp4 = File(workDir, "final_output.mp4")
+        val audioOnly = headers[HEADER_AUDIO_ONLY] == "true" ||
+            task.fileName.endsWith(".m4a", ignoreCase = true)
+        val outputFile = File(workDir, if (audioOnly) "final_output.m4a" else "final_output.mp4")
+        val clipStartMs = headers[HEADER_CLIP_START_MS]?.toLongOrNull()?.takeIf { it >= 0L }
+        val clipEndMs = headers[HEADER_CLIP_END_MS]?.toLongOrNull()?.takeIf { it > 0L }
+        val overrideAudioUrl = headers[HEADER_AUDIO_VARIANT_URL]?.takeIf { it.isNotBlank() }
 
         when (task.streamFormat) {
             StreamFormat.HLS -> downloadHls(
                 manifestUrl = task.url,
                 selectedVariantId = headers[HEADER_VARIANT_ID],
+                overrideAudioUrl = overrideAudioUrl,
+                audioOnly = audioOnly,
+                clipStartMs = clipStartMs,
+                clipEndMs = clipEndMs,
                 headers = headers,
                 workDir = workDir,
-                outputMp4 = outputMp4,
+                outputMp4 = outputFile,
                 rateLimiter = rateLimiter,
                 shouldPause = shouldPause,
                 onStatus = onStatus,
@@ -96,9 +120,13 @@ class HlsDashDownloader(
             StreamFormat.DASH -> downloadDash(
                 manifestUrl = task.url,
                 selectedVariantId = headers[HEADER_VARIANT_ID],
+                overrideAudioTrackId = overrideAudioUrl,
+                audioOnly = audioOnly,
+                clipStartMs = clipStartMs,
+                clipEndMs = clipEndMs,
                 headers = headers,
                 workDir = workDir,
-                outputMp4 = outputMp4,
+                outputMp4 = outputFile,
                 rateLimiter = rateLimiter,
                 shouldPause = shouldPause,
                 onStatus = onStatus,
@@ -106,11 +134,14 @@ class HlsDashDownloader(
             )
             StreamFormat.DUAL_MP4 -> downloadDualMp4(
                 videoUrl = task.url,
-                audioUrl = headers[HEADER_AUDIO_URL],
+                audioUrl = overrideAudioUrl ?: headers[HEADER_AUDIO_URL],
+                audioOnly = audioOnly,
+                clipStartMs = clipStartMs,
+                clipEndMs = clipEndMs,
                 connectionsCount = task.connectionsCount,
                 headers = headers,
                 workDir = workDir,
-                outputMp4 = outputMp4,
+                outputMp4 = outputFile,
                 rateLimiter = rateLimiter,
                 shouldPause = shouldPause,
                 onStatus = onStatus,
@@ -119,10 +150,10 @@ class HlsDashDownloader(
             StreamFormat.DIRECT -> throw IllegalArgumentException("Formato directo no usa StreamDownloadDelegate")
         }
 
-        if (!outputMp4.exists() || outputMp4.length() == 0L) {
-            throw IOException("El archivo MP4 resultante está vacío")
+        if (!outputFile.exists() || outputFile.length() == 0L) {
+            throw IOException("El archivo resultante está vacío")
         }
-        outputMp4
+        outputFile
     }
 
     private data class DownloadedHlsTrack(
@@ -135,6 +166,10 @@ class HlsDashDownloader(
     private suspend fun downloadHls(
         manifestUrl: String,
         selectedVariantId: String?,
+        overrideAudioUrl: String?,
+        audioOnly: Boolean,
+        clipStartMs: Long?,
+        clipEndMs: Long?,
         headers: Map<String, String>,
         workDir: File,
         outputMp4: File,
@@ -162,10 +197,11 @@ class HlsDashDownloader(
                     is HlsParseResult.Media -> videoParsed.playlist
                     is HlsParseResult.Master -> throw IOException("Master playlist anidado no soportado")
                 }
-                if (!chosen.audioUrl.isNullOrBlank() && chosen.audioUrl != chosen.url) {
+                val resolvedAudioUrl = overrideAudioUrl ?: chosen.audioUrl
+                if (!resolvedAudioUrl.isNullOrBlank() && resolvedAudioUrl != chosen.url) {
                     runCatching {
-                        val audioText = fetchText(chosen.audioUrl, headers)
-                        val audioParsed = HlsParser.parse(chosen.audioUrl, audioText)
+                        val audioText = fetchText(resolvedAudioUrl, headers)
+                        val audioParsed = HlsParser.parse(resolvedAudioUrl, audioText)
                         if (audioParsed is HlsParseResult.Media && audioParsed.playlist.segments.isNotEmpty()) {
                             audioPlaylist = audioParsed.playlist
                         }
@@ -227,32 +263,40 @@ class HlsDashDownloader(
 
         if (outputMp4.exists()) outputMp4.delete()
 
-        val remuxed = when {
-            videoTrack.combinedFmp4File != null && (audioTrack == null || audioTrack.combinedFmp4File != null) -> {
-                Media3Mp4Remuxer.remuxMp4Files(
-                    primaryFile = videoTrack.combinedFmp4File,
-                    secondaryAudioFile = audioTrack?.combinedFmp4File,
-                    outputFile = outputMp4
-                )
+        val canFastRemux = !audioOnly && clipStartMs == null && clipEndMs == null
+        val remuxed = if (canFastRemux) {
+            when {
+                videoTrack.combinedFmp4File != null && (audioTrack == null || audioTrack.combinedFmp4File != null) -> {
+                    Media3Mp4Remuxer.remuxMp4Files(
+                        primaryFile = videoTrack.combinedFmp4File,
+                        secondaryAudioFile = audioTrack?.combinedFmp4File,
+                        outputFile = outputMp4
+                    )
+                }
+                !videoTrack.isFmp4 && (audioTrack == null || !audioTrack.isFmp4) -> {
+                    Media3Mp4Remuxer.remuxTsSegments(
+                        videoSegments = videoTrack.segments,
+                        audioSegments = audioTrack?.segments,
+                        outputFile = outputMp4
+                    )
+                }
+                else -> false
             }
-            !videoTrack.isFmp4 && (audioTrack == null || !audioTrack.isFmp4) -> {
-                Media3Mp4Remuxer.remuxTsSegments(
-                    videoSegments = videoTrack.segments,
-                    audioSegments = audioTrack?.segments,
-                    outputFile = outputMp4
-                )
-            }
-            else -> false
+        } else {
+            false
         }
 
         if (!remuxed) {
             if (outputMp4.exists()) outputMp4.delete()
             muxToMp4WithMedia3(
-                videoUri = Uri.fromFile(videoTrack.localM3u8),
+                videoUri = if (audioOnly && audioTrack != null) Uri.fromFile(audioTrack.localM3u8) else Uri.fromFile(videoTrack.localM3u8),
                 videoMimeType = MimeTypes.APPLICATION_M3U8,
-                audioUri = audioTrack?.localM3u8?.let { Uri.fromFile(it) },
-                audioMimeType = audioTrack?.localM3u8?.let { MimeTypes.APPLICATION_M3U8 },
-                outputPath = outputMp4.absolutePath
+                audioUri = if (audioOnly) null else audioTrack?.localM3u8?.let { Uri.fromFile(it) },
+                audioMimeType = if (audioOnly) null else audioTrack?.localM3u8?.let { MimeTypes.APPLICATION_M3U8 },
+                outputPath = outputMp4.absolutePath,
+                audioOnly = audioOnly,
+                clipStartMs = clipStartMs,
+                clipEndMs = clipEndMs
             )
         }
     }
@@ -369,6 +413,10 @@ class HlsDashDownloader(
     private suspend fun downloadDash(
         manifestUrl: String,
         selectedVariantId: String?,
+        overrideAudioTrackId: String?,
+        audioOnly: Boolean,
+        clipStartMs: Long?,
+        clipEndMs: Long?,
         headers: Map<String, String>,
         workDir: File,
         outputMp4: File,
@@ -380,22 +428,28 @@ class HlsDashDownloader(
         val mpdXml = fetchText(manifestUrl, headers)
         val manifest = DashParser.parse(manifestUrl, mpdXml)
 
-        val chosenVideo = if (!selectedVariantId.isNullOrBlank()) {
-            manifest.videoTracks.firstOrNull { it.id == selectedVariantId }
-        } else {
+        val chosenVideo = if (audioOnly) {
             null
-        } ?: manifest.videoTracks.maxWithOrNull(
-            compareBy<DashTrack> { it.height }.thenBy { it.bandwidth }
-        )
+        } else {
+            if (!selectedVariantId.isNullOrBlank()) {
+                manifest.videoTracks.firstOrNull { it.id == selectedVariantId }
+            } else {
+                null
+            } ?: manifest.videoTracks.maxWithOrNull(
+                compareBy<DashTrack> { it.height }.thenBy { it.bandwidth }
+            )
+        }
 
         val audioOnlySelected = chosenVideo == null && selectedVariantId != null &&
             manifest.audioTracks.any { it.id == selectedVariantId }
 
-        val chosenAudio = if (audioOnlySelected) {
-            manifest.audioTracks.firstOrNull { it.id == selectedVariantId }
-        } else {
-            manifest.audioTracks.maxByOrNull { it.bandwidth }
-        }
+        val chosenAudio = when {
+            !overrideAudioTrackId.isNullOrBlank() ->
+                manifest.audioTracks.firstOrNull { it.id == overrideAudioTrackId }
+            audioOnlySelected ->
+                manifest.audioTracks.firstOrNull { it.id == selectedVariantId }
+            else -> null
+        } ?: manifest.audioTracks.maxByOrNull { it.bandwidth }
 
         if (chosenVideo == null && chosenAudio == null) {
             throw IOException("El manifiesto DASH no contiene pistas descargables")
@@ -453,11 +507,16 @@ class HlsDashDownloader(
         val primary = videoFile ?: audioFile ?: throw IOException("No hay pistas DASH para unir")
         val secondary = if (videoFile != null) audioFile else null
 
-        val remuxed = Media3Mp4Remuxer.remuxMp4Files(
-            primaryFile = primary,
-            secondaryAudioFile = secondary,
-            outputFile = outputMp4
-        )
+        val canFastRemux = !audioOnly && clipStartMs == null && clipEndMs == null
+        val remuxed = if (canFastRemux) {
+            Media3Mp4Remuxer.remuxMp4Files(
+                primaryFile = primary,
+                secondaryAudioFile = secondary,
+                outputFile = outputMp4
+            )
+        } else {
+            false
+        }
 
         if (!remuxed) {
             if (outputMp4.exists()) outputMp4.delete()
@@ -468,7 +527,10 @@ class HlsDashDownloader(
                         videoMimeType = MimeTypes.VIDEO_MP4,
                         audioUri = Uri.fromFile(audioFile),
                         audioMimeType = MimeTypes.AUDIO_MP4,
-                        outputPath = outputMp4.absolutePath
+                        outputPath = outputMp4.absolutePath,
+                        audioOnly = audioOnly,
+                        clipStartMs = clipStartMs,
+                        clipEndMs = clipEndMs
                     )
                 }
                 videoFile != null -> {
@@ -477,7 +539,10 @@ class HlsDashDownloader(
                         videoMimeType = MimeTypes.VIDEO_MP4,
                         audioUri = null,
                         audioMimeType = null,
-                        outputPath = outputMp4.absolutePath
+                        outputPath = outputMp4.absolutePath,
+                        audioOnly = audioOnly,
+                        clipStartMs = clipStartMs,
+                        clipEndMs = clipEndMs
                     )
                 }
                 audioFile != null -> {
@@ -486,7 +551,10 @@ class HlsDashDownloader(
                         videoMimeType = MimeTypes.AUDIO_MP4,
                         audioUri = null,
                         audioMimeType = null,
-                        outputPath = outputMp4.absolutePath
+                        outputPath = outputMp4.absolutePath,
+                        audioOnly = true,
+                        clipStartMs = clipStartMs,
+                        clipEndMs = clipEndMs
                     )
                 }
             }
@@ -544,7 +612,10 @@ class HlsDashDownloader(
         videoMimeType: String,
         audioUri: Uri?,
         audioMimeType: String?,
-        outputPath: String
+        outputPath: String,
+        audioOnly: Boolean = false,
+        clipStartMs: Long? = null,
+        clipEndMs: Long? = null
     ) = withContext(Dispatchers.Main) {
         suspendCancellableCoroutine<Unit> { continuation ->
             val listener = object : Transformer.Listener {
@@ -569,20 +640,47 @@ class HlsDashDownloader(
                 .addListener(listener)
                 .build()
 
-            val primaryMediaItem = MediaItem.Builder()
-                .setUri(videoUri)
-                .setMimeType(videoMimeType)
-                .build()
-            val primaryEdited = EditedMediaItem.Builder(primaryMediaItem).build()
+            fun applyClipping(builder: MediaItem.Builder): MediaItem.Builder {
+                if (clipStartMs != null || clipEndMs != null) {
+                    val clipBuilder = MediaItem.ClippingConfiguration.Builder()
+                    if (clipStartMs != null && clipStartMs > 0L) {
+                        clipBuilder.setStartPositionMs(clipStartMs)
+                    }
+                    if (clipEndMs != null && clipEndMs > (clipStartMs ?: 0L)) {
+                        clipBuilder.setEndPositionMs(clipEndMs)
+                    }
+                    builder.setClippingConfiguration(clipBuilder.build())
+                }
+                return builder
+            }
 
-            if (audioUri != null && audioMimeType != null) {
+            val primaryMediaItem = applyClipping(
+                MediaItem.Builder()
+                    .setUri(videoUri)
+                    .setMimeType(videoMimeType)
+            ).build()
+
+            if (audioOnly) {
+                val audioInputUri = audioUri ?: videoUri
+                val audioInputMime = audioMimeType ?: videoMimeType
+                val audioOnlyItem = applyClipping(
+                    MediaItem.Builder()
+                        .setUri(audioInputUri)
+                        .setMimeType(audioInputMime)
+                ).build()
+                val audioEdited = EditedMediaItem.Builder(audioOnlyItem)
+                    .setRemoveVideo(true)
+                    .build()
+                transformer.start(audioEdited, outputPath)
+            } else if (audioUri != null && audioMimeType != null) {
                 val videoOnlyEdited = EditedMediaItem.Builder(primaryMediaItem)
                     .setRemoveAudio(true)
                     .build()
-                val audioMediaItem = MediaItem.Builder()
-                    .setUri(audioUri)
-                    .setMimeType(audioMimeType)
-                    .build()
+                val audioMediaItem = applyClipping(
+                    MediaItem.Builder()
+                        .setUri(audioUri)
+                        .setMimeType(audioMimeType)
+                ).build()
                 val audioOnlyEdited = EditedMediaItem.Builder(audioMediaItem)
                     .setRemoveVideo(true)
                     .build()
@@ -592,6 +690,7 @@ class HlsDashDownloader(
                 val composition = Composition.Builder(listOf(videoSeq, audioSeq)).build()
                 transformer.start(composition, outputPath)
             } else {
+                val primaryEdited = EditedMediaItem.Builder(primaryMediaItem).build()
                 transformer.start(primaryEdited, outputPath)
             }
 
@@ -658,6 +757,9 @@ class HlsDashDownloader(
     private suspend fun downloadDualMp4(
         videoUrl: String,
         audioUrl: String?,
+        audioOnly: Boolean,
+        clipStartMs: Long?,
+        clipEndMs: Long?,
         connectionsCount: Int,
         headers: Map<String, String>,
         workDir: File,
@@ -667,10 +769,11 @@ class HlsDashDownloader(
         onStatus: suspend (DownloadStatus) -> Unit,
         onProgress: suspend (Long, Long, Long) -> Unit
     ) {
-        val videoFile = File(workDir, "dual_video.mp4")
+        val targetVideoUrl = if (audioOnly && !audioUrl.isNullOrBlank()) null else videoUrl
+        val videoFile = targetVideoUrl?.let { File(workDir, "dual_video.mp4") }
         val audioFile = audioUrl?.takeIf { it.isNotBlank() }?.let { File(workDir, "dual_audio.mp4") }
 
-        val videoLen = probeLength(videoUrl, headers)
+        val videoLen = if (targetVideoUrl != null) probeLength(targetVideoUrl, headers) else 0L
         val audioLen = if (audioUrl != null && audioFile != null) probeLength(audioUrl, headers) else 0L
         val combinedTotal = (if (videoLen > 0L) videoLen else 0L) + (if (audioLen > 0L) audioLen else 0L)
         val downloadedBytes = AtomicLong(0L)
@@ -690,18 +793,20 @@ class HlsDashDownloader(
         }
 
         coroutineScope {
-            val videoJob = async(Dispatchers.IO) {
-                downloadTrackFile(
-                    url = videoUrl,
-                    outFile = videoFile,
-                    knownLength = videoLen,
-                    chunks = connectionsCount.coerceIn(1, 6),
-                    headers = headers,
-                    rateLimiter = rateLimiter,
-                    shouldPause = shouldPause,
-                    onBytes = { reportChunkBytes(it) }
-                )
-            }
+            val videoJob = if (targetVideoUrl != null && videoFile != null) {
+                async(Dispatchers.IO) {
+                    downloadTrackFile(
+                        url = targetVideoUrl,
+                        outFile = videoFile,
+                        knownLength = videoLen,
+                        chunks = connectionsCount.coerceIn(1, 6),
+                        headers = headers,
+                        rateLimiter = rateLimiter,
+                        shouldPause = shouldPause,
+                        onBytes = { reportChunkBytes(it) }
+                    )
+                }
+            } else null
             val audioJob = if (audioUrl != null && audioFile != null) {
                 async(Dispatchers.IO) {
                     downloadTrackFile(
@@ -717,7 +822,7 @@ class HlsDashDownloader(
                 }
             } else null
 
-            videoJob.await()
+            videoJob?.await()
             audioJob?.await()
         }
 
@@ -726,19 +831,28 @@ class HlsDashDownloader(
         onStatus(DownloadStatus.MERGING)
 
         if (outputMp4.exists()) outputMp4.delete()
-        val remuxed = Media3Mp4Remuxer.remuxMp4Files(
-            primaryFile = videoFile,
-            secondaryAudioFile = audioFile,
-            outputFile = outputMp4
-        )
+        val canFastRemux = !audioOnly && clipStartMs == null && clipEndMs == null && videoFile != null
+        val remuxed = if (canFastRemux && videoFile != null) {
+            Media3Mp4Remuxer.remuxMp4Files(
+                primaryFile = videoFile,
+                secondaryAudioFile = audioFile,
+                outputFile = outputMp4
+            )
+        } else {
+            false
+        }
         if (!remuxed) {
             if (outputMp4.exists()) outputMp4.delete()
+            val primaryFile = videoFile ?: audioFile ?: throw IOException("No hay pistas para procesar")
             muxToMp4WithMedia3(
-                videoUri = Uri.fromFile(videoFile),
-                videoMimeType = MimeTypes.VIDEO_MP4,
-                audioUri = audioFile?.let { Uri.fromFile(it) },
-                audioMimeType = if (audioFile != null) MimeTypes.AUDIO_MP4 else null,
-                outputPath = outputMp4.absolutePath
+                videoUri = Uri.fromFile(primaryFile),
+                videoMimeType = if (videoFile != null) MimeTypes.VIDEO_MP4 else MimeTypes.AUDIO_MP4,
+                audioUri = if (videoFile != null) audioFile?.let { Uri.fromFile(it) } else null,
+                audioMimeType = if (videoFile != null && audioFile != null) MimeTypes.AUDIO_MP4 else null,
+                outputPath = outputMp4.absolutePath,
+                audioOnly = audioOnly,
+                clipStartMs = clipStartMs,
+                clipEndMs = clipEndMs
             )
         }
     }
@@ -958,5 +1072,9 @@ class HlsDashDownloader(
     companion object {
         const val HEADER_VARIANT_ID = "X-D1dm-Variant-Id"
         const val HEADER_AUDIO_URL = "X-D1dm-Audio-Url"
+        const val HEADER_AUDIO_VARIANT_URL = "X-D1dm-Audio-Variant-Url"
+        const val HEADER_AUDIO_ONLY = "X-D1dm-Audio-Only"
+        const val HEADER_CLIP_START_MS = "X-D1dm-Clip-Start-Ms"
+        const val HEADER_CLIP_END_MS = "X-D1dm-Clip-End-Ms"
     }
 }

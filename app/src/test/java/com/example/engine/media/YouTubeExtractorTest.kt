@@ -181,4 +181,128 @@ class YouTubeExtractorTest {
         assertEquals(720, videoVariants.first().height)
         assertTrue(videoVariants.first().codecs.orEmpty().contains("avc1", ignoreCase = true))
     }
+
+    @Test
+    fun parsePlayerResponse_descramblesSignatureCipherUsingPlayerJs() {
+        val server = okhttp3.mockwebserver.MockWebServer()
+        server.start()
+        try {
+            val baseJs = """
+                var ab={
+                  r:function(a){a.reverse()},
+                  s:function(a,b){a.splice(0,b)},
+                  w:function(a,b){var c=a[0];a[0]=a[b%a.length];a[b%a.length]=c}
+                };
+                deSig=function(a){a=a.split("");ab.s(a,1);ab.r(a);ab.w(a,2);return a.join("")};
+            """.trimIndent()
+            server.enqueue(okhttp3.mockwebserver.MockResponse().setBody(baseJs))
+
+            val cipher = "s=1abcd&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%3Fitag%3D18"
+            val sampleJson = """
+                {
+                  "playabilityStatus": { "status": "OK" },
+                  "videoDetails": {
+                    "videoId": "xyz12345678",
+                    "title": "Cipher Video",
+                    "author": "Test",
+                    "lengthSeconds": "90"
+                  },
+                  "streamingData": {
+                    "formats": [
+                      {
+                        "itag": 18,
+                        "signatureCipher": "$cipher",
+                        "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                        "bitrate": 500000,
+                        "width": 640,
+                        "height": 360,
+                        "qualityLabel": "360p"
+                      }
+                    ]
+                  }
+                }
+            """.trimIndent()
+
+            val extractor = YouTubeExtractor(OkHttpClient())
+            val candidate = extractor.parsePlayerResponse(
+                rawJson = sampleJson,
+                videoId = "xyz12345678",
+                pageUrl = "https://m.youtube.com/watch?v=xyz12345678",
+                tabId = "tab1",
+                clientUserAgent = "TestAgent/1.0",
+                requiresWebOrigin = true,
+                baseJsUrl = server.url("/s/player/abc/base.js").toString()
+            )
+
+            assertNotNull(candidate)
+            // "1abcd" -> splice(1) => "abcd" -> reverse => "dcba" -> swap(2) => "bcda"
+            assertEquals(
+                "https://rr1.googlevideo.com/videoplayback?itag=18&sig=bcda",
+                candidate!!.variants.first().url
+            )
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun parsePlayerResponse_extractsSubtitleTracks() {
+        val sampleJson = """
+            {
+              "playabilityStatus": { "status": "OK" },
+              "videoDetails": {
+                "videoId": "sub12345678",
+                "title": "Subtitled Talk",
+                "author": "Channel",
+                "lengthSeconds": "120"
+              },
+              "captions": {
+                "playerCaptionsTracklistRenderer": {
+                  "captionTracks": [
+                    {
+                      "baseUrl": "https://www.youtube.com/api/timedtext?v=sub12345678&lang=es",
+                      "languageCode": "es",
+                      "name": { "simpleText": "Español" }
+                    },
+                    {
+                      "baseUrl": "https://www.youtube.com/api/timedtext?v=sub12345678&lang=en&fmt=vtt",
+                      "languageCode": "en",
+                      "name": { "runs": [ { "text": "English" } ] }
+                    }
+                  ]
+                }
+              },
+              "streamingData": {
+                "formats": [
+                  {
+                    "itag": 18,
+                    "url": "https://rr1.googlevideo.com/videoplayback?itag=18",
+                    "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                    "bitrate": 500000,
+                    "width": 640,
+                    "height": 360,
+                    "qualityLabel": "360p"
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val extractor = YouTubeExtractor(OkHttpClient())
+        val candidate = extractor.parsePlayerResponse(
+            rawJson = sampleJson,
+            videoId = "sub12345678",
+            pageUrl = "https://www.youtube.com/watch?v=sub12345678",
+            tabId = "tab1",
+            clientUserAgent = "TestAgent/1.0"
+        )
+
+        assertNotNull(candidate)
+        assertEquals(2, candidate!!.subtitles.size)
+        assertEquals("Español", candidate.subtitles[0].label)
+        assertEquals("es", candidate.subtitles[0].languageCode)
+        assertTrue(candidate.subtitles[0].url.contains("fmt=vtt"))
+        assertEquals("English", candidate.subtitles[1].label)
+        assertEquals("en", candidate.subtitles[1].languageCode)
+    }
 }

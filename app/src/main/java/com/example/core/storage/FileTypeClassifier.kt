@@ -17,7 +17,7 @@ object FileTypeClassifier {
         "jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "avif", "heic"
     )
     private val documentExtensions = setOf(
-        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "epub", "md", "json"
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "epub", "md", "json", "vtt", "srt"
     )
     private val archiveExtensions = setOf(
         "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "apk"
@@ -147,6 +147,8 @@ object FileTypeClassifier {
             "zip" -> "application/zip"
             "apk" -> "application/vnd.android.package-archive"
             "txt" -> "text/plain"
+            "vtt" -> "text/vtt"
+            "srt" -> "application/x-subrip"
             else -> null
         }
     }
@@ -170,6 +172,8 @@ object FileTypeClassifier {
             "application/zip" -> "zip"
             "application/vnd.android.package-archive" -> "apk"
             "text/plain" -> "txt"
+            "text/vtt" -> "vtt"
+            "application/x-subrip" -> "srt"
             "text/html" -> "html"
             else -> null
         }

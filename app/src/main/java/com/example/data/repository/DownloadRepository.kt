@@ -30,10 +30,15 @@ class DownloadRepository(
         streamFormatOverride: StreamFormat? = null
     ): Long {
         val streamFormat = streamFormatOverride ?: FileTypeClassifier.detectStreamFormat(url, mimeType)
+        val isAudioStream = mimeType?.startsWith("audio/", ignoreCase = true) == true ||
+            suggestedFileName?.endsWith(".m4a", ignoreCase = true) == true
         val fileName = suggestedFileName?.takeIf { it.isNotBlank() }?.let {
             val sanitized = FileTypeClassifier.sanitizeFileName(it)
-            if (streamFormat != StreamFormat.DIRECT && !sanitized.endsWith(".mp4", ignoreCase = true)) {
-                sanitized.substringBeforeLast('.', sanitized) + ".mp4"
+            if (streamFormat != StreamFormat.DIRECT) {
+                val targetExt = if (isAudioStream) ".m4a" else ".mp4"
+                if (!sanitized.endsWith(targetExt, ignoreCase = true)) {
+                    sanitized.substringBeforeLast('.', sanitized) + targetExt
+                } else sanitized
             } else sanitized
         } ?: FileTypeClassifier.resolveFileName(
             url = url,

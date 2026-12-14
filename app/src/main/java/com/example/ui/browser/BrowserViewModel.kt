@@ -8,22 +8,28 @@ import com.example.core.network.CookieBridge
 import com.example.core.storage.FileTypeClassifier
 import com.example.data.repository.BrowserRepository
 import com.example.data.repository.DownloadRepository
+import com.example.data.repository.PasswordRepository
 import com.example.data.repository.SettingsRepository
 import com.example.domain.model.AppSettings
 import com.example.domain.model.BookmarkItem
 import com.example.domain.model.BrowserTab
+import com.example.domain.model.DownloadContainer
 import com.example.domain.model.HistoryItem
 import com.example.domain.model.MediaCandidate
+import com.example.domain.model.PasswordItem
 import com.example.domain.model.StreamFormat
 import com.example.domain.model.StreamVariant
+import com.example.domain.model.SubtitleTrack
 import com.example.engine.browser.AdBlocker
+import com.example.engine.browser.BlockedRequestLogEntry
 import com.example.engine.browser.MediaSniffer
+import com.example.engine.browser.TabShieldStats
 import com.example.engine.download.SegmentedDownloader
 import com.example.engine.media.HlsDashDownloader
+import com.example.engine.media.YouTubeExtractResult
 import com.example.engine.media.YouTubeExtractor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -34,6 +40,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.net.URLEncoder
 import java.util.UUID
 
@@ -44,6 +51,21 @@ data class PendingDownloadPrompt(
     val headers: Map<String, String> = emptyMap(),
     val streamFormat: StreamFormat = StreamFormat.DIRECT
 )
+
+data class PendingSaveCredential(
+    val pageUrl: String,
+    val siteTitle: String,
+    val username: String,
+    val password: String,
+    val isUpdate: Boolean
+)
+
+sealed interface YouTubeUiState {
+    data object Idle : YouTubeUiState
+    data class Extracting(val videoId: String) : YouTubeUiState
+    data class Ready(val videoId: String) : YouTubeUiState
+    data class Failed(val videoId: String, val reason: String) : YouTubeUiState
+}
 
 data class AdBlockStats(
     val blockedAds: Int = 0,
@@ -70,8 +92,16 @@ class BrowserViewModel(
     val mediaSniffer: MediaSniffer,
     private val hlsDashDownloader: HlsDashDownloader,
     private val segmentedDownloader: SegmentedDownloader,
-    private val youTubeExtractor: YouTubeExtractor? = null
+    private val youTubeExtractor: YouTubeExtractor? = null,
+    private val passwordRepository: PasswordRepository? = null
 ) : ViewModel() {
+
+    private data class YouTubeBridgeSnapshot(
+        val videoId: String,
+        val visitorData: String? = null,
+        val playerJson: String? = null,
+        val playerJsUrl: String? = null
+    )
 
     private val _tabs = MutableStateFlow<List<BrowserTab>>(emptyList())
     private val _activeTabId = MutableStateFlow("")
@@ -95,8 +125,37 @@ class BrowserViewModel(
     private val _previewUrl = MutableStateFlow<String?>(null)
     val previewUrl: StateFlow<String?> = _previewUrl
 
+    private val _youTubeStateByTab = MutableStateFlow<Map<String, YouTubeUiState>>(emptyMap())
+    val activeYouTubeState: StateFlow<YouTubeUiState> = combine(
+        _activeTabId,
+        _youTubeStateByTab
+    ) { activeId, map ->
+        map[activeId] ?: YouTubeUiState.Idle
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = YouTubeUiState.Idle
+    )
+
+    private val _autofillByTab = MutableStateFlow<Map<String, List<PasswordItem>>>(emptyMap())
+    val autofillSuggestions: StateFlow<List<PasswordItem>> = combine(
+        _activeTabId,
+        _autofillByTab
+    ) { activeId, map ->
+        map[activeId].orEmpty()
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    private val _pendingSaveCredential = MutableStateFlow<PendingSaveCredential?>(null)
+    val pendingSaveCredential: StateFlow<PendingSaveCredential?> = _pendingSaveCredential
+
     private val lastExtractedYouTubeByTab = mutableMapOf<String, String>()
+    private val activeExtractVideoIdByTab = mutableMapOf<String, String>()
     private val ytExtractJobsByTab = mutableMapOf<String, Job>()
+    private val ytSnapshotsByTab = mutableMapOf<String, YouTubeBridgeSnapshot>()
 
     @Volatile
     var adBlockEnabledFlag: Boolean = true
@@ -131,6 +190,31 @@ class BrowserViewModel(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = emptyList()
+    )
+
+    val pausedDomains: StateFlow<Set<String>> = adBlocker.pausedDomains
+    val incognitoPausedByTab: StateFlow<Map<String, Set<String>>> = adBlocker.incognitoPausedByTab
+
+    val activeTabShieldLogs: StateFlow<List<BlockedRequestLogEntry>> = combine(
+        _activeTabId,
+        adBlocker.logsByTab
+    ) { activeId, logsMap ->
+        logsMap[activeId].orEmpty()
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val activeTabShieldStats: StateFlow<TabShieldStats> = combine(
+        _activeTabId,
+        adBlocker.statsByTab
+    ) { activeId, statsMap ->
+        statsMap[activeId] ?: TabShieldStats()
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = TabShieldStats()
     )
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -268,6 +352,13 @@ class BrowserViewModel(
         val currentList = _tabs.value
         val closing = currentList.firstOrNull { it.id == tabId } ?: return
         mediaSniffer.clearTab(tabId)
+        adBlocker.clearTab(tabId)
+        ytExtractJobsByTab.remove(tabId)?.cancel()
+        lastExtractedYouTubeByTab.remove(tabId)
+        activeExtractVideoIdByTab.remove(tabId)
+        ytSnapshotsByTab.remove(tabId)
+        _youTubeStateByTab.update { it - tabId }
+        _autofillByTab.update { it - tabId }
         onWebViewCleanup(tabId, closing.isIncognito)
 
         val remaining = currentList.filterNot { it.id == tabId }
@@ -306,8 +397,10 @@ class BrowserViewModel(
     }
 
     fun navigateTabTo(tabId: String, url: String) {
-        mediaSniffer.clearTab(tabId)
+        mediaSniffer.clearTabForNavigation(tabId, url)
         lastExtractedYouTubeByTab.remove(tabId)
+        ytSnapshotsByTab.remove(tabId)
+        _autofillByTab.update { it - tabId }
         _tabs.update { list ->
             list.map {
                 if (it.id == tabId) it.copy(url = url, isLoading = url != HOME_URL) else it
@@ -320,6 +413,8 @@ class BrowserViewModel(
         if (url != HOME_URL) {
             _navigationRequests.value = tabId to url
             maybeExtractYouTube(tabId, url)
+        } else {
+            _youTubeStateByTab.update { it - tabId }
         }
     }
 
@@ -332,9 +427,6 @@ class BrowserViewModel(
             }
         }
         persistNormalTabs()
-        if (active.url != HOME_URL) {
-            _navigationRequests.value = active.id to active.url
-        }
     }
 
     fun consumeNavigationRequest() {
@@ -382,6 +474,9 @@ class BrowserViewModel(
         }
         if (url != HOME_URL) {
             maybeExtractYouTube(tabId, url)
+        } else {
+            _youTubeStateByTab.update { it - tabId }
+            _autofillByTab.update { it - tabId }
         }
         if (recordHistoryOnFinish && !tab.isIncognito && url != HOME_URL) {
             viewModelScope.launch {
@@ -391,25 +486,193 @@ class BrowserViewModel(
         }
     }
 
-    private fun maybeExtractYouTube(tabId: String, url: String) {
+    fun onYouTubeBridgeState(
+        tabId: String,
+        pageUrl: String,
+        visitorData: String?,
+        playerJson: String?,
+        playerJsUrl: String?
+    ) {
+        val videoId = YouTubeExtractor.extractVideoId(pageUrl) ?: return
+        val existingSnap = ytSnapshotsByTab[tabId]
+        val mergedSnap = YouTubeBridgeSnapshot(
+            videoId = videoId,
+            visitorData = visitorData ?: existingSnap?.takeIf { it.videoId == videoId }?.visitorData,
+            playerJson = playerJson ?: existingSnap?.takeIf { it.videoId == videoId }?.playerJson,
+            playerJsUrl = playerJsUrl ?: existingSnap?.takeIf { it.videoId == videoId }?.playerJsUrl
+        )
+        ytSnapshotsByTab[tabId] = mergedSnap
+
+        // Sync tab URL on YouTube SPA transitions (e.g. clicking a video from home feed or swiping Shorts)
+        val tab = _tabs.value.firstOrNull { it.id == tabId }
+        if (tab != null && tab.url != pageUrl && pageUrl.isNotBlank()) {
+            _tabs.update { list ->
+                list.map { if (it.id == tabId) it.copy(url = pageUrl) else it }
+            }
+            if (_activeTabId.value == tabId) {
+                _addressInput.value = pageUrl
+            }
+        }
+
+        val currentState = _youTubeStateByTab.value[tabId]
+        val hasCandidate = mediaSniffer.hasYouTubeCandidate(tabId, videoId)
+        if (!hasCandidate && currentState !is YouTubeUiState.Extracting) {
+            maybeExtractYouTube(tabId, pageUrl, forceRefresh = currentState is YouTubeUiState.Failed)
+        }
+    }
+
+    fun retryYouTubeExtraction() {
+        val active = uiState.value.activeTab ?: return
+        if (!YouTubeExtractor.isYouTubeUrl(active.url)) return
+        maybeExtractYouTube(active.id, active.url, forceRefresh = true)
+    }
+
+    private fun maybeExtractYouTube(
+        tabId: String,
+        url: String,
+        forceRefresh: Boolean = false
+    ) {
         val extractor = youTubeExtractor ?: return
         val videoId = YouTubeExtractor.extractVideoId(url)
         if (videoId == null) {
             if (lastExtractedYouTubeByTab.remove(tabId) != null) {
                 mediaSniffer.clearTab(tabId)
             }
+            activeExtractVideoIdByTab.remove(tabId)
+            ytExtractJobsByTab.remove(tabId)?.cancel()
+            _youTubeStateByTab.update { it - tabId }
             return
         }
-        if (lastExtractedYouTubeByTab[tabId] == videoId) return
-        lastExtractedYouTubeByTab[tabId] = videoId
+
+        val hasCandidate = mediaSniffer.hasYouTubeCandidate(tabId, videoId)
+        if (!forceRefresh && lastExtractedYouTubeByTab[tabId] == videoId && hasCandidate) {
+            _youTubeStateByTab.update { it + (tabId to YouTubeUiState.Ready(videoId)) }
+            return
+        }
+
+        val runningJob = ytExtractJobsByTab[tabId]
+        if (!forceRefresh && runningJob?.isActive == true && activeExtractVideoIdByTab[tabId] == videoId) {
+            return
+        }
+
+        activeExtractVideoIdByTab[tabId] = videoId
         ytExtractJobsByTab[tabId]?.cancel()
         ytExtractJobsByTab[tabId] = viewModelScope.launch {
-            mediaSniffer.clearTab(tabId)
-            val candidate = extractor.extractCandidate(pageUrl = url, tabId = tabId)
-            if (candidate != null && lastExtractedYouTubeByTab[tabId] == videoId) {
-                mediaSniffer.registerExtractedCandidate(tabId, candidate)
+            mediaSniffer.clearTabForNavigation(tabId, url)
+            _youTubeStateByTab.update { it + (tabId to YouTubeUiState.Extracting(videoId)) }
+
+            val snap = ytSnapshotsByTab[tabId]?.takeIf { it.videoId == videoId }
+            val result = extractor.extractCandidateResult(
+                pageUrl = url,
+                tabId = tabId,
+                forceRefresh = forceRefresh,
+                webViewVisitorData = snap?.visitorData,
+                webViewPlayerJson = snap?.playerJson,
+                webViewPlayerJsUrl = snap?.playerJsUrl
+            )
+
+            // Confirm tab is still pointing at the same videoId
+            val currentTabUrl = _tabs.value.firstOrNull { it.id == tabId }?.url.orEmpty()
+            val currentVideoId = YouTubeExtractor.extractVideoId(currentTabUrl) ?: videoId
+            if (currentVideoId != videoId) return@launch
+
+            when (result) {
+                is YouTubeExtractResult.Success -> {
+                    lastExtractedYouTubeByTab[tabId] = videoId
+                    mediaSniffer.registerExtractedCandidate(tabId, result.candidate)
+                    _youTubeStateByTab.update { it + (tabId to YouTubeUiState.Ready(videoId)) }
+                }
+                is YouTubeExtractResult.Failure -> {
+                    lastExtractedYouTubeByTab.remove(tabId)
+                    _youTubeStateByTab.update {
+                        it + (tabId to YouTubeUiState.Failed(videoId, result.reason))
+                    }
+                }
             }
         }
+    }
+
+    // --- Password Manager Autofill & Save Prompt ---
+
+    fun onLoginFormState(tabId: String, pageUrl: String, hasLoginForm: Boolean) {
+        val repo = passwordRepository ?: return
+        if (!hasLoginForm || pageUrl.isBlank() || pageUrl == HOME_URL) {
+            _autofillByTab.update { it - tabId }
+            return
+        }
+        viewModelScope.launch {
+            val matches = repo.findMatchingCredentials(pageUrl)
+            _autofillByTab.update { current ->
+                if (matches.isEmpty()) current - tabId else current + (tabId to matches)
+            }
+        }
+    }
+
+    fun dismissAutofillSuggestions() {
+        val activeId = _activeTabId.value
+        if (activeId.isNotBlank()) {
+            _autofillByTab.update { it - activeId }
+        }
+    }
+
+    fun onCredentialsSubmitted(
+        tabId: String,
+        pageUrl: String,
+        siteTitle: String,
+        username: String,
+        password: String
+    ) {
+        val repo = passwordRepository ?: return
+        val tab = _tabs.value.firstOrNull { it.id == tabId }
+        if (tab?.isIncognito == true || password.isBlank() || pageUrl.isBlank()) return
+
+        viewModelScope.launch {
+            val existing = repo.findMatchingCredentials(pageUrl)
+            val cleanUser = username.trim()
+            val matchedByUser = existing.firstOrNull {
+                it.username.equals(cleanUser, ignoreCase = true)
+            }
+            if (matchedByUser != null && matchedByUser.password == password) {
+                return@launch
+            }
+            // Also avoid prompting if username was empty and a saved entry already has this exact password
+            if (cleanUser.isEmpty() && existing.any { it.password == password }) {
+                return@launch
+            }
+            val isUpdate = matchedByUser != null
+            _pendingSaveCredential.value = PendingSaveCredential(
+                pageUrl = pageUrl,
+                siteTitle = siteTitle,
+                username = cleanUser,
+                password = password,
+                isUpdate = isUpdate
+            )
+        }
+    }
+
+    fun acceptSaveCredential() {
+        val pending = _pendingSaveCredential.value ?: return
+        val repo = passwordRepository ?: return
+        _pendingSaveCredential.value = null
+        viewModelScope.launch {
+            repo.saveOrUpdateCredential(
+                pageUrl = pending.pageUrl,
+                siteTitle = pending.siteTitle,
+                username = pending.username,
+                password = pending.password
+            )
+            val activeTab = uiState.value.activeTab
+            if (activeTab != null) {
+                val refreshed = repo.findMatchingCredentials(activeTab.url)
+                _autofillByTab.update { current ->
+                    if (refreshed.isEmpty()) current - activeTab.id else current + (activeTab.id to refreshed)
+                }
+            }
+        }
+    }
+
+    fun dismissSaveCredential() {
+        _pendingSaveCredential.value = null
     }
 
     fun toggleBookmarkForCurrent() {
@@ -452,6 +715,19 @@ class BrowserViewModel(
 
     fun incrementBlockedPopup() {
         _adStats.update { it.copy(blockedPopups = it.blockedPopups + 1) }
+    }
+
+    fun toggleDomainPauseForActiveTab(): Boolean {
+        val active = uiState.value.activeTab ?: return false
+        val host = AdBlocker.extractHostLower(active.url) ?: return false
+        return adBlocker.toggleDomainPause(host, tabId = active.id, isIncognito = active.isIncognito)
+    }
+
+    fun clearActiveTabShieldLogs() {
+        val tabId = _activeTabId.value
+        if (tabId.isNotBlank()) {
+            adBlocker.clearTabLogs(tabId)
+        }
     }
 
     fun promptDownload(
@@ -534,14 +810,18 @@ class BrowserViewModel(
                         extraHeaders = candidate.headers
                     )
                 }
-                val variants = hlsDashDownloader.probeVariants(
+                val probed = hlsDashDownloader.probeDetails(
                     url = candidate.url,
                     format = candidate.format,
                     headers = headers
                 )
                 mediaSniffer.updateCandidateMetadata(
                     tabId,
-                    candidate.copy(headers = headers, variants = variants)
+                    candidate.copy(
+                        headers = headers,
+                        variants = probed.variants,
+                        subtitles = (candidate.subtitles + probed.subtitles).distinctBy { it.url }
+                    )
                 )
                 _probingUrl.value = null
             }
@@ -584,14 +864,40 @@ class BrowserViewModel(
         return currentTitle
     }
 
-    fun enqueueDetectedMedia(candidate: MediaCandidate, chosenVariant: StreamVariant? = null) {
+    fun enqueueDetectedMedia(
+        candidate: MediaCandidate,
+        chosenVariant: StreamVariant? = null,
+        containerOverride: DownloadContainer? = null,
+        selectedAudioVariant: StreamVariant? = null,
+        clipStartMs: Long? = null,
+        clipEndMs: Long? = null
+    ) {
         viewModelScope.launch {
             val settings = settingsRepository.settings.first()
             val resolvedVariant = chosenVariant ?: candidate.variants.firstOrNull()
-            val resolvedFormat = resolvedVariant?.formatOverride ?: candidate.format
-            val targetUrl = when {
-                resolvedVariant != null && (resolvedFormat == StreamFormat.DIRECT || resolvedFormat == StreamFormat.DUAL_MP4 || resolvedFormat == StreamFormat.HLS && resolvedVariant.url.contains(".m3u8", true)) -> resolvedVariant.url
+            val wantAudioOnly = resolvedVariant?.isAudioOnly == true || containerOverride == DownloadContainer.M4A
+            val hasTrim = (clipStartMs != null && clipStartMs > 0L) || (clipEndMs != null && clipEndMs > 0L)
+
+            var resolvedFormat = resolvedVariant?.formatOverride ?: candidate.format
+            var targetUrl = when {
+                resolvedVariant != null && (
+                    resolvedFormat == StreamFormat.DIRECT ||
+                        resolvedFormat == StreamFormat.DUAL_MP4 ||
+                        (resolvedFormat == StreamFormat.HLS && resolvedVariant.url.contains(".m3u8", true))
+                    ) -> resolvedVariant.url
                 else -> candidate.url
+            }
+
+            // If user picked M4A audio-only with an explicit direct audio variant on DUAL_MP4, download that direct audio URL or remux
+            if (wantAudioOnly && selectedAudioVariant != null &&
+                selectedAudioVariant.formatOverride == StreamFormat.DIRECT &&
+                !hasTrim
+            ) {
+                targetUrl = selectedAudioVariant.url
+                resolvedFormat = StreamFormat.DIRECT
+            } else if ((hasTrim || wantAudioOnly) && resolvedFormat == StreamFormat.DIRECT) {
+                // Route progressive MP4 through Media3 pipeline when trimming or extracting M4A audio
+                resolvedFormat = StreamFormat.DUAL_MP4
             }
 
             val mergedExtra = candidate.headers + (resolvedVariant?.headers.orEmpty())
@@ -605,17 +911,34 @@ class BrowserViewModel(
 
             if (resolvedVariant != null) {
                 if (resolvedFormat == StreamFormat.DUAL_MP4 && !resolvedVariant.audioUrl.isNullOrBlank()) {
-                    extraHeaders[HlsDashDownloader.HEADER_AUDIO_URL] = resolvedVariant.audioUrl
+                    extraHeaders[HlsDashDownloader.HEADER_AUDIO_URL] = selectedAudioVariant?.url ?: resolvedVariant.audioUrl
                 } else if (resolvedFormat == StreamFormat.HLS || resolvedFormat == StreamFormat.DASH) {
                     extraHeaders[HlsDashDownloader.HEADER_VARIANT_ID] = resolvedVariant.url
+                    if (selectedAudioVariant != null) {
+                        extraHeaders[HlsDashDownloader.HEADER_AUDIO_VARIANT_URL] = selectedAudioVariant.url
+                    }
                 }
             }
+            if (wantAudioOnly && resolvedFormat != StreamFormat.DIRECT) {
+                extraHeaders[HlsDashDownloader.HEADER_AUDIO_ONLY] = "true"
+            }
+            if (clipStartMs != null && clipStartMs >= 0L && hasTrim) {
+                extraHeaders[HlsDashDownloader.HEADER_CLIP_START_MS] = clipStartMs.toString()
+            }
+            if (clipEndMs != null && clipEndMs > 0L && hasTrim) {
+                extraHeaders[HlsDashDownloader.HEADER_CLIP_END_MS] = clipEndMs.toString()
+            }
 
-            val resolvedMime = resolvedVariant?.mimeType ?: candidate.mimeType
+            val resolvedMime = when {
+                wantAudioOnly -> "audio/mp4"
+                else -> resolvedVariant?.mimeType ?: candidate.mimeType
+            }
             val baseName = candidate.title.substringBeforeLast('.', candidate.title)
             val suggestedFileName = when {
-                resolvedVariant?.isAudioOnly == true -> {
-                    val audioExt = FileTypeClassifier.extensionFromMime(resolvedMime) ?: "m4a"
+                wantAudioOnly -> {
+                    val audioExt = if (resolvedFormat == StreamFormat.DIRECT) {
+                        FileTypeClassifier.extensionFromMime(selectedAudioVariant?.mimeType ?: resolvedMime) ?: "m4a"
+                    } else "m4a"
                     "$baseName.$audioExt"
                 }
                 resolvedFormat != StreamFormat.DIRECT -> "$baseName.mp4"
@@ -631,6 +954,32 @@ class BrowserViewModel(
                 speedLimitKBps = settings.speedLimitKBps,
                 headers = extraHeaders,
                 streamFormatOverride = resolvedFormat
+            )
+        }
+    }
+
+    fun enqueueSubtitleDownload(candidate: MediaCandidate, subtitle: SubtitleTrack) {
+        viewModelScope.launch {
+            val settings = settingsRepository.settings.first()
+            val baseName = candidate.title.substringBeforeLast('.', candidate.title)
+            val langTag = subtitle.languageCode.ifBlank { "sub" }
+            val ext = if (subtitle.mimeType.contains("subrip", true)) "srt" else "vtt"
+            val headers = withContext(Dispatchers.IO) {
+                CookieBridge.buildHeadersMap(
+                    url = subtitle.url,
+                    referer = candidate.sourcePageUrl,
+                    extraHeaders = candidate.headers
+                )
+            }
+            downloadRepository.enqueueDownload(
+                url = subtitle.url,
+                suggestedFileName = "${baseName}_$langTag.$ext",
+                mimeType = subtitle.mimeType,
+                connectionsCount = 1,
+                wifiOnly = settings.wifiOnlyDefault,
+                speedLimitKBps = settings.speedLimitKBps,
+                headers = headers,
+                streamFormatOverride = StreamFormat.DIRECT
             )
         }
     }
@@ -680,7 +1029,8 @@ class BrowserViewModel(
             mediaSniffer: MediaSniffer,
             hlsDashDownloader: HlsDashDownloader,
             segmentedDownloader: SegmentedDownloader,
-            youTubeExtractor: YouTubeExtractor? = null
+            youTubeExtractor: YouTubeExtractor? = null,
+            passwordRepository: PasswordRepository? = null
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -692,7 +1042,8 @@ class BrowserViewModel(
                     mediaSniffer = mediaSniffer,
                     hlsDashDownloader = hlsDashDownloader,
                     segmentedDownloader = segmentedDownloader,
-                    youTubeExtractor = youTubeExtractor
+                    youTubeExtractor = youTubeExtractor,
+                    passwordRepository = passwordRepository
                 ) as T
             }
         }

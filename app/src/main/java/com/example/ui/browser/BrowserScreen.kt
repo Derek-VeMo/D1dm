@@ -48,6 +48,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadForOffline
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Public
@@ -58,9 +59,11 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -120,6 +123,13 @@ fun BrowserScreen(
     val backgroundRequest by viewModel.backgroundLoadRequests.collectAsStateWithLifecycle()
     val linkContext by viewModel.linkContext.collectAsStateWithLifecycle()
     val previewUrl by viewModel.previewUrl.collectAsStateWithLifecycle()
+    val youTubeState by viewModel.activeYouTubeState.collectAsStateWithLifecycle()
+    val autofillSuggestions by viewModel.autofillSuggestions.collectAsStateWithLifecycle()
+    val pendingSaveCredential by viewModel.pendingSaveCredential.collectAsStateWithLifecycle()
+    val shieldLogs by viewModel.activeTabShieldLogs.collectAsStateWithLifecycle()
+    val tabShieldStats by viewModel.activeTabShieldStats.collectAsStateWithLifecycle()
+    val pausedDomains by viewModel.pausedDomains.collectAsStateWithLifecycle()
+    val incognitoPausedByTab by viewModel.incognitoPausedByTab.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
@@ -129,6 +139,7 @@ fun BrowserScreen(
     var showTabsSheet by remember { mutableStateOf(false) }
     var showBookmarksSheet by remember { mutableStateOf(false) }
     var showMediaSheet by remember { mutableStateOf(false) }
+    var showShieldSheet by remember { mutableStateOf(false) }
 
     val activeTab = state.activeTab
 
@@ -163,11 +174,27 @@ fun BrowserScreen(
                 tabsCount = state.tabs.size,
                 searchEngineName = state.settings.searchEngine.displayName,
                 isCurrentBookmarked = state.isCurrentBookmarked,
+                tabShieldTotalBlocked = tabShieldStats.totalBlocked,
+                isCurrentDomainPaused = remember(
+                    activeTab?.id,
+                    activeTab?.url,
+                    activeTab?.isIncognito,
+                    pausedDomains,
+                    incognitoPausedByTab
+                ) {
+                    val host = com.example.engine.browser.AdBlocker.extractHostLower(activeTab?.url.orEmpty())
+                    host != null && viewModel.adBlocker.isDomainPaused(
+                        host = host,
+                        tabId = activeTab?.id,
+                        isIncognito = activeTab?.isIncognito == true
+                    )
+                },
                 viewModel = viewModel,
                 webViewPool = webViewPool,
                 onOpenTabsSheet = { showTabsSheet = true },
                 onOpenBookmarksSheet = { showBookmarksSheet = true },
-                onOpenMediaSheet = { showMediaSheet = true }
+                onOpenMediaSheet = { showMediaSheet = true },
+                onOpenShieldSheet = { showShieldSheet = true }
             )
 
             Box(
@@ -204,15 +231,54 @@ fun BrowserScreen(
                     }
                 }
             }
+
+            if (activeTab != null && activeTab.url != BrowserViewModel.HOME_URL && autofillSuggestions.isNotEmpty()) {
+                AutofillBar(
+                    suggestions = autofillSuggestions,
+                    onPickCredential = { item ->
+                        webViewPool.fillCredentials(activeTab.id, item.username, item.password)
+                        viewModel.dismissAutofillSuggestions()
+                        coroutineScope.launch {
+                            snackbarHostState.showSnackbar("Credenciales rellenadas (${item.username.ifBlank { item.siteName }})")
+                        }
+                    },
+                    onDismiss = viewModel::dismissAutofillSuggestions
+                )
+            }
         }
 
         if (activeTab != null && activeTab.url != BrowserViewModel.HOME_URL) {
             MediaDetectFab(
                 viewModel = viewModel,
-                onOpenMediaSheet = { showMediaSheet = true },
+                youTubeState = youTubeState,
+                onOpenMediaSheet = {
+                    if (youTubeState is YouTubeUiState.Failed) {
+                        webViewPool.requestYouTubeSnapshot(activeTab.id)
+                    }
+                    showMediaSheet = true
+                },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(16.dp)
+                    .padding(
+                        start = 16.dp,
+                        end = 16.dp,
+                        bottom = if (autofillSuggestions.isNotEmpty()) 76.dp else 16.dp
+                    )
+            )
+        }
+
+        pendingSaveCredential?.let { pending ->
+            SaveCredentialPromptCard(
+                pending = pending,
+                onConfirm = {
+                    val msg = if (pending.isUpdate) "Contraseña actualizada en D1dm" else "Contraseña guardada en D1dm"
+                    viewModel.acceptSaveCredential()
+                    coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
+                },
+                onDismiss = viewModel::dismissSaveCredential,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(horizontal = 16.dp, vertical = 68.dp)
             )
         }
 
@@ -261,11 +327,48 @@ fun BrowserScreen(
         MediaDetectorSheet(
             candidates = detectedMedia,
             probingUrl = state.probingVariantsForUrl,
+            youTubeState = youTubeState,
+            onRetryYouTube = {
+                activeTab?.let { webViewPool.requestYouTubeSnapshot(it.id) }
+                viewModel.retryYouTubeExtraction()
+            },
             onProbeCandidate = viewModel::probeCandidateMetadata,
             onDownloadCandidate = viewModel::enqueueDetectedMedia,
+            onDownloadSubtitle = viewModel::enqueueSubtitleDownload,
             onClearAll = viewModel::clearDetectedMedia,
             onClearShortOrGifs = viewModel::clearShortOrGifMedia,
             onDismiss = { showMediaSheet = false }
+        )
+    }
+
+    if (showShieldSheet) {
+        val currentHost = com.example.engine.browser.AdBlocker.extractHostLower(activeTab?.url.orEmpty())
+        val isPaused = currentHost != null && viewModel.adBlocker.isDomainPaused(
+            host = currentHost,
+            tabId = activeTab?.id,
+            isIncognito = activeTab?.isIncognito == true
+        )
+        ShieldConsoleSheet(
+            currentHost = currentHost,
+            isDomainPaused = isPaused,
+            isIncognito = activeTab?.isIncognito == true,
+            tabStats = tabShieldStats,
+            logs = shieldLogs,
+            onToggleDomainPause = {
+                val pausedNow = viewModel.toggleDomainPauseForActiveTab()
+                activeTab?.id?.let { tabId ->
+                    if (activeTab.url != BrowserViewModel.HOME_URL) {
+                        webViewPool.get(tabId)?.reload()
+                    }
+                }
+                coroutineScope.launch {
+                    snackbarHostState.showSnackbar(
+                        if (pausedNow) "Escudo pausado en $currentHost" else "Escudo activado en $currentHost"
+                    )
+                }
+            },
+            onClearLogs = viewModel::clearActiveTabShieldLogs,
+            onDismiss = { showShieldSheet = false }
         )
     }
 
@@ -360,11 +463,14 @@ private fun BrowserTopBar(
     tabsCount: Int,
     searchEngineName: String,
     isCurrentBookmarked: Boolean,
+    tabShieldTotalBlocked: Int,
+    isCurrentDomainPaused: Boolean,
     viewModel: BrowserViewModel,
     webViewPool: WebViewPool,
     onOpenTabsSheet: () -> Unit,
     onOpenBookmarksSheet: () -> Unit,
-    onOpenMediaSheet: () -> Unit
+    onOpenMediaSheet: () -> Unit,
+    onOpenShieldSheet: () -> Unit
 ) {
     val context = LocalContext.current
     var showMenu by remember { mutableStateOf(false) }
@@ -436,6 +542,9 @@ private fun BrowserTopBar(
                     webViewPool = webViewPool,
                     activeTab = activeTab,
                     searchEngineName = searchEngineName,
+                    isCurrentDomainPaused = isCurrentDomainPaused,
+                    tabShieldTotalBlocked = tabShieldTotalBlocked,
+                    onOpenShieldSheet = onOpenShieldSheet,
                     modifier = Modifier.weight(1f)
                 )
 
@@ -577,25 +686,28 @@ private fun BrowserTopBar(
                                 },
                                 onClick = {
                                     showMenu = false
+                                    val newMode = !(activeTab?.isDesktopMode ?: false)
                                     viewModel.toggleDesktopModeForActiveTab()
                                     activeTab?.id?.let { tabId ->
-                                        val wv = webViewPool.get(tabId)
-                                        val newMode = !(activeTab.isDesktopMode)
-                                        val ua = if (newMode) {
-                                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                                        } else {
-                                            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
-                                        }
-                                        wv?.settings?.userAgentString = ua
-                                        if (wv != null && activeTab.url != BrowserViewModel.HOME_URL) {
-                                            wv.reload()
-                                        }
+                                        webViewPool.setDesktopMode(
+                                            tabId = tabId,
+                                            isDesktopMode = newMode,
+                                            reloadIfLoaded = activeTab.url != BrowserViewModel.HOME_URL
+                                        )
                                     }
                                 }
                             )
-                            if (detectedMedia.isNotEmpty()) {
+                            if (detectedMedia.isNotEmpty() || com.example.engine.media.YouTubeExtractor.isYouTubeUrl(activeTab?.url.orEmpty())) {
                                 DropdownMenuItem(
-                                    text = { Text("Descargar medios (${detectedMedia.size})") },
+                                    text = {
+                                        Text(
+                                            if (detectedMedia.isNotEmpty()) {
+                                                "Descargar medios (${detectedMedia.size})"
+                                            } else {
+                                                "Descargar video de YouTube"
+                                            }
+                                        )
+                                    },
                                     leadingIcon = {
                                         Icon(
                                             Icons.Default.DownloadForOffline,
@@ -613,7 +725,11 @@ private fun BrowserTopBar(
                             DropdownMenuItem(
                                 text = {
                                     Text(
-                                        "Bloqueados: ${adStats.blockedAds} anuncios • ${adStats.blockedPopups} pop-ups",
+                                        if (isCurrentDomainPaused) {
+                                            "Escudo pausado • Ver consola ($tabShieldTotalBlocked)"
+                                        } else {
+                                            "Escudo D1dm ($tabShieldTotalBlocked en pestaña • ${adStats.blockedAds} total)"
+                                        },
                                         style = MaterialTheme.typography.bodySmall
                                     )
                                 },
@@ -621,10 +737,13 @@ private fun BrowserTopBar(
                                     Icon(
                                         Icons.Default.Shield,
                                         contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary
+                                        tint = if (isCurrentDomainPaused) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                                     )
                                 },
-                                onClick = { showMenu = false }
+                                onClick = {
+                                    showMenu = false
+                                    onOpenShieldSheet()
+                                }
                             )
                         }
                     }
@@ -651,6 +770,9 @@ private fun OmnibarAddressField(
     webViewPool: WebViewPool,
     activeTab: BrowserTab?,
     searchEngineName: String,
+    isCurrentDomainPaused: Boolean,
+    tabShieldTotalBlocked: Int,
+    onOpenShieldSheet: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val addressInput by viewModel.addressInput.collectAsStateWithLifecycle()
@@ -674,24 +796,46 @@ private fun OmnibarAddressField(
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 12.dp),
+                .padding(horizontal = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(
-                imageVector = when {
-                    activeTab?.isIncognito == true -> Icons.Default.Security
-                    isHttps -> Icons.Default.Lock
-                    else -> Icons.Default.Search
-                },
-                contentDescription = null,
-                modifier = Modifier.size(16.dp),
-                tint = when {
-                    activeTab?.isIncognito == true -> MaterialTheme.colorScheme.secondary
-                    isHttps -> MaterialTheme.colorScheme.primary
-                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+            if (!isHome) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clickable(onClick = onOpenShieldSheet)
+                        .testTag("omnibar_shield_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Shield,
+                        contentDescription = "Escudo D1dm ($tabShieldTotalBlocked bloqueados)",
+                        modifier = Modifier.size(17.dp),
+                        tint = when {
+                            isCurrentDomainPaused -> MaterialTheme.colorScheme.error
+                            activeTab?.isIncognito == true -> MaterialTheme.colorScheme.secondary
+                            else -> MaterialTheme.colorScheme.primary
+                        }
+                    )
                 }
-            )
-            Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(4.dp))
+            } else {
+                Icon(
+                    imageVector = when {
+                        activeTab?.isIncognito == true -> Icons.Default.Security
+                        isHttps -> Icons.Default.Lock
+                        else -> Icons.Default.Search
+                    },
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                    tint = when {
+                        activeTab?.isIncognito == true -> MaterialTheme.colorScheme.secondary
+                        isHttps -> MaterialTheme.colorScheme.primary
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+                Spacer(Modifier.width(8.dp))
+            }
             Box(modifier = Modifier.weight(1f)) {
                 if (addressInput.isEmpty()) {
                     Text(
@@ -763,6 +907,7 @@ private fun OmnibarAddressField(
 @Composable
 private fun MediaDetectFab(
     viewModel: BrowserViewModel,
+    youTubeState: YouTubeUiState,
     onOpenMediaSheet: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -770,28 +915,49 @@ private fun MediaDetectFab(
     val fabCandidates = remember(detectedMedia) { detectedMedia.filterNot { it.isShortOrGif } }
     val hasYouTube = remember(fabCandidates) { fabCandidates.any { it.id.contains("_yt_") } }
     val hasPlayingMedia = remember(fabCandidates) { fabCandidates.any { it.isPlaying } }
+    val isVisible = fabCandidates.isNotEmpty() ||
+        youTubeState is YouTubeUiState.Extracting ||
+        youTubeState is YouTubeUiState.Failed
 
     AnimatedVisibility(
-        visible = fabCandidates.isNotEmpty(),
+        visible = isVisible,
         enter = scaleIn(),
         exit = scaleOut(),
         modifier = modifier
     ) {
         ExtendedFloatingActionButton(
             onClick = onOpenMediaSheet,
-            containerColor = MaterialTheme.colorScheme.secondary,
-            contentColor = MaterialTheme.colorScheme.onSecondary,
+            containerColor = if (youTubeState is YouTubeUiState.Failed && fabCandidates.isEmpty()) {
+                MaterialTheme.colorScheme.primaryContainer
+            } else {
+                MaterialTheme.colorScheme.secondary
+            },
+            contentColor = if (youTubeState is YouTubeUiState.Failed && fabCandidates.isEmpty()) {
+                MaterialTheme.colorScheme.onPrimaryContainer
+            } else {
+                MaterialTheme.colorScheme.onSecondary
+            },
             icon = {
-                Icon(
-                    imageVector = Icons.Default.DownloadForOffline,
-                    contentDescription = "Descargar multimedia detectada"
-                )
+                if (youTubeState is YouTubeUiState.Extracting && fabCandidates.isEmpty()) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onSecondary
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.DownloadForOffline,
+                        contentDescription = "Descargar multimedia detectada"
+                    )
+                }
             },
             text = {
                 val count = fabCandidates.size
                 Text(
                     text = when {
                         hasYouTube -> "Descargar video"
+                        youTubeState is YouTubeUiState.Extracting && count == 0 -> "Analizando YouTube..."
+                        youTubeState is YouTubeUiState.Failed && count == 0 -> "Descargar YouTube"
                         hasPlayingMedia && count == 1 -> "Descargar video"
                         hasPlayingMedia -> "Reproduciendo ($count)"
                         count == 1 -> "1 archivo"
@@ -801,6 +967,164 @@ private fun MediaDetectFab(
             },
             modifier = Modifier.testTag("media_detect_fab")
         )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AutofillBar(
+    suggestions: List<com.example.domain.model.PasswordItem>,
+    onPickCredential: (com.example.domain.model.PasswordItem) -> Unit,
+    onDismiss: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        tonalElevation = 4.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("password_autofill_bar")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Key,
+                contentDescription = "Autocompletar contraseña",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(18.dp)
+            )
+            FlowRow(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                suggestions.take(3).forEach { item ->
+                    AssistChip(
+                        onClick = { onPickCredential(item) },
+                        label = {
+                            Text(
+                                text = item.username.ifBlank { item.siteName },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp),
+                                tint = MaterialTheme.colorScheme.secondary
+                            )
+                        },
+                        colors = AssistChipDefaults.assistChipColors(
+                            containerColor = MaterialTheme.colorScheme.surface
+                        ),
+                        modifier = Modifier.testTag("autofill_chip_${item.id}")
+                    )
+                }
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.minimumInteractiveComponentSize()
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Cerrar sugerencias",
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SaveCredentialPromptCard(
+    pending: PendingSaveCredential,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val displayHost = remember(pending.pageUrl) {
+        com.example.data.repository.PasswordRepository.extractNormalizedHost(pending.pageUrl)
+            ?: pending.siteTitle.ifBlank { pending.pageUrl }
+    }
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 8.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+        modifier = modifier
+            .fillMaxWidth()
+            .widthIn(max = 520.dp)
+            .testTag("save_credential_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.Key,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (pending.isUpdate) "¿Actualizar contraseña guardada?" else "¿Guardar contraseña en D1dm?",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = buildString {
+                            append(displayHost)
+                            if (pending.username.isNotBlank()) {
+                                append(" • ")
+                                append(pending.username)
+                            }
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("save_credential_dismiss_button")
+                ) {
+                    Text("Ahora no")
+                }
+                Spacer(Modifier.width(8.dp))
+                Button(
+                    onClick = onConfirm,
+                    modifier = Modifier.testTag("save_credential_confirm_button")
+                ) {
+                    Text(if (pending.isUpdate) "Actualizar" else "Guardar")
+                }
+            }
+        }
     }
 }
 

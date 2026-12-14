@@ -372,9 +372,8 @@ fun DownloadsScreen(
             candidates = listOf(ytCandidate),
             probingUrl = null,
             onProbeCandidate = {},
-            onDownloadCandidate = { candidate, variant ->
-                viewModel.enqueueYouTubeVariant(candidate, variant)
-            },
+            onDownloadCandidate = viewModel::enqueueYouTubeVariant,
+            onDownloadSubtitle = viewModel::enqueueSubtitleDownload,
             onClearAll = viewModel::dismissYouTubePrompt,
             onClearShortOrGifs = {},
             onDismiss = viewModel::dismissYouTubePrompt

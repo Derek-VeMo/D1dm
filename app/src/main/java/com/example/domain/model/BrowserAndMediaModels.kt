@@ -63,7 +63,8 @@ data class AppSettings(
     val adBlockEnabled: Boolean = true,
     val blockPopups: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
-    val githubToken: String = ""
+    val githubToken: String = "",
+    val customAdBlockRules: String = ""
 )
 
 data class BrowserTab(
@@ -117,6 +118,22 @@ data class StreamVariant(
     val headers: Map<String, String> = emptyMap()
 )
 
+data class SubtitleTrack(
+    val label: String,
+    val languageCode: String,
+    val url: String,
+    val mimeType: String = "text/vtt"
+)
+
+enum class DownloadContainer(
+    val label: String,
+    val extension: String,
+    val mimeType: String
+) {
+    MP4("MP4 (Video)", "mp4", "video/mp4"),
+    M4A("M4A (Audio)", "m4a", "audio/mp4")
+}
+
 data class MediaCandidate(
     val id: String,
     val url: String,
@@ -127,6 +144,7 @@ data class MediaCandidate(
     val sourcePageUrl: String = "",
     val headers: Map<String, String> = emptyMap(),
     val variants: List<StreamVariant> = emptyList(),
+    val subtitles: List<SubtitleTrack> = emptyList(),
     val durationSec: Double = 0.0,
     val width: Int = 0,
     val height: Int = 0,
