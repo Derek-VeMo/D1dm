@@ -952,6 +952,15 @@ class AbpFilterEngine {
         for (line in rawRules) {
             val trimmed = line.trim()
             if (trimmed.isEmpty() || trimmed.startsWith("!") || trimmed.startsWith("[")) continue
+            if (trimmed.startsWith("#") &&
+                !trimmed.startsWith("##") &&
+                !trimmed.startsWith("#@#") &&
+                !trimmed.startsWith("#?#") &&
+                !trimmed.startsWith("#$#") &&
+                !trimmed.startsWith("#%#")
+            ) {
+                continue
+            }
 
             // Check 1DM-style hosts-file rules: "0.0.0.0 domain.com" or "127.0.0.1 domain.com" or "::1 domain.com"
             if (trimmed.startsWith("0.0.0.0 ") || trimmed.startsWith("127.0.0.1 ") ||
@@ -963,6 +972,15 @@ class AbpFilterEngine {
                     pureBlockHosts.add(hostToken)
                     networkCount++
                 }
+                continue
+            }
+
+            // Skip extended AdGuard/uBO cosmetic, HTML-filtering, and script-injection syntaxes
+            // so they never fall through to the network rule parser
+            if ("#$#" in trimmed || "#@$#" in trimmed || "#%#" in trimmed ||
+                "#@%#" in trimmed || "#?#" in trimmed || "#@?#" in trimmed ||
+                "##^" in trimmed || "#@#^" in trimmed
+            ) {
                 continue
             }
 
@@ -1044,7 +1062,9 @@ class AbpFilterEngine {
 
             val compiled = parseRuleLine(trimmed, removeParams) ?: continue
             if (compiled.cspPolicy != null) {
-                cspRules.add(compiled)
+                if (!compiled.isException) {
+                    cspRules.add(compiled)
+                }
                 continue
             }
             networkCount++
@@ -1244,17 +1264,28 @@ class AbpFilterEngine {
     private fun isSafeCssSelector(selector: String): Boolean {
         if (selector.isBlank() || selector.length > 180) return false
         if (selector.startsWith("^") || selector.startsWith("+js(")) return false
-        val lower = selector.lowercase(Locale.ROOT)
+        val trimmedSel = selector.trim()
+        if (trimmedSel.startsWith(",") || trimmedSel.endsWith(",") || ",," in trimmedSel) return false
+        val lower = trimmedSel.lowercase(Locale.ROOT)
+        if (lower in BARE_DANGEROUS_SELECTORS) return false
         if (":has-text(" in lower ||
             ":-abp-" in lower ||
             ":xpath(" in lower ||
             ":matches-css(" in lower ||
             ":matches-attr(" in lower ||
+            ":matches-path(" in lower ||
             ":upward(" in lower ||
             ":remove(" in lower ||
             ":style(" in lower ||
+            ":watch-attr(" in lower ||
+            ":nth-ancestor(" in lower ||
             "{" in lower ||
-            "}" in lower
+            "}" in lower ||
+            ";" in lower ||
+            "/*" in lower ||
+            "*/" in lower ||
+            "\n" in lower ||
+            "\r" in lower
         ) {
             return false
         }
@@ -1272,7 +1303,8 @@ class AbpFilterEngine {
             body = body.removePrefix("@@")
         }
 
-        val dollarIdx = body.lastIndexOf('$')
+        val isBareRegex = body.startsWith("/") && body.endsWith("/") && body.length > 2
+        val dollarIdx = if (isBareRegex) -1 else body.lastIndexOf('$')
         val patternPart = if (dollarIdx >= 0) body.substring(0, dollarIdx) else body
         val optionsPart = if (dollarIdx >= 0) body.substring(dollarIdx + 1) else ""
 
@@ -1282,52 +1314,97 @@ class AbpFilterEngine {
         val excludeDomains = mutableSetOf<String>()
         var cspPolicy: String? = null
         var hasRemoveParamOnly = false
+        var hasUnsupportedModifier = false
+        val pendingGlobalRemoveParams = mutableListOf<String>()
 
         if (optionsPart.isNotBlank()) {
-            optionsPart.split(',').forEach { optRaw ->
+            val opts = optionsPart.split(',')
+            for (optRaw in opts) {
                 val opt = optRaw.trim().lowercase(Locale.ROOT)
+                if (opt.isEmpty()) continue
                 when {
+                    opt == "badfilter" ||
+                        opt == "generichide" || opt == "ghide" ||
+                        opt == "elemhide" || opt == "ehide" ||
+                        opt == "specifichide" || opt == "shide" ||
+                        opt == "genericblock" -> return null
                     opt == "third-party" || opt == "3p" -> thirdParty = true
                     opt == "~third-party" || opt == "1p" || opt == "first-party" -> thirdParty = false
                     opt == "script" -> types.add(RequestResourceType.SCRIPT)
                     opt == "xmlhttprequest" || opt == "xhr" -> types.add(RequestResourceType.XHR)
-                    opt == "document" -> types.add(RequestResourceType.DOCUMENT)
-                    opt == "subdocument" -> types.add(RequestResourceType.SUBDOCUMENT)
+                    opt == "document" || opt == "doc" -> types.add(RequestResourceType.DOCUMENT)
+                    opt == "subdocument" || opt == "frame" -> types.add(RequestResourceType.SUBDOCUMENT)
                     opt == "image" -> types.add(RequestResourceType.IMAGE)
                     opt == "media" -> types.add(RequestResourceType.MEDIA)
-                    opt == "stylesheet" -> types.add(RequestResourceType.STYLESHEET)
+                    opt == "stylesheet" || opt == "css" -> types.add(RequestResourceType.STYLESHEET)
                     opt == "ping" || opt == "beacon" -> types.add(RequestResourceType.PING)
                     opt == "popup" -> types.add(RequestResourceType.POPUP)
-                    opt.startsWith("domain=") -> {
-                        opt.removePrefix("domain=").split('|').forEach { d ->
+                    opt == "important" || opt == "all" || opt == "match-case" -> Unit
+                    opt.startsWith("domain=") || opt.startsWith("from=") -> {
+                        val rawDomains = opt.substringAfter('=')
+                        var hasIncludeSpec = false
+                        rawDomains.split('|').forEach { d ->
                             val cleanD = d.trim()
+                            if (cleanD.isEmpty()) return@forEach
                             if (cleanD.startsWith("~")) {
-                                normalizeHost(cleanD.removePrefix("~"))?.let(excludeDomains::add)
+                                val host = normalizeHost(cleanD.removePrefix("~"))
+                                if (host != null && host.contains('.') && '*' !in host && '/' !in host) {
+                                    excludeDomains.add(host)
+                                }
                             } else {
-                                normalizeHost(cleanD)?.let(includeDomains::add)
+                                hasIncludeSpec = true
+                                val host = normalizeHost(cleanD)
+                                if (host != null && host.contains('.') && '*' !in host && '/' !in host) {
+                                    includeDomains.add(host)
+                                }
                             }
+                        }
+                        if (hasIncludeSpec && includeDomains.isEmpty()) {
+                            return null
                         }
                     }
                     opt.startsWith("removeparam=") -> {
+                        if (isException || (patternPart.isNotBlank() && patternPart != "*")) {
+                            return null
+                        }
                         val paramSpec = opt.removePrefix("removeparam=")
                         paramSpec.split('|').forEach { p ->
                             val cleanP = p.trim().lowercase(Locale.ROOT)
-                            if (cleanP.isNotBlank() && !cleanP.startsWith("/")) {
-                                removeParamsOut.add(cleanP)
+                            if (cleanP.length >= 3 &&
+                                !cleanP.startsWith("/") &&
+                                !cleanP.startsWith("~") &&
+                                cleanP.all { it.isLetterOrDigit() || it == '_' || it == '-' } &&
+                                cleanP !in SAFE_QUERY_PARAMS
+                            ) {
+                                pendingGlobalRemoveParams.add(cleanP)
                             }
                         }
-                        if (patternPart.isBlank() || patternPart == "*") {
-                            hasRemoveParamOnly = true
-                        }
+                        hasRemoveParamOnly = true
                     }
                     opt.startsWith("csp=") -> {
-                        cspPolicy = optRaw.trim().substringAfter("=")
+                        val policy = optRaw.trim().substringAfter("=").trim()
+                        if (policy.isEmpty()) return null
+                        cspPolicy = policy
+                    }
+                    opt.startsWith("redirect=") || opt.startsWith("redirect-rule=") || opt.startsWith("rewrite=") -> {
+                        // Safe only when scoped to an anchored host or domain; never allow unscoped wildcard redirects
+                        hasUnsupportedModifier = true
+                    }
+                    else -> {
+                        // Reject unknown modifiers (to=, denyallow=, header=, permissions=, method=, ~script, etc.)
+                        // so ignoring a narrowing condition never turns a rule into a global blocker.
+                        return null
                     }
                 }
             }
         }
 
-        if (hasRemoveParamOnly) return null
+        if (hasRemoveParamOnly) {
+            if (includeDomains.isEmpty() && excludeDomains.isEmpty()) {
+                removeParamsOut.addAll(pendingGlobalRemoveParams)
+            }
+            return null
+        }
 
         var anchoredHost: String? = null
         var matcher: AbpPatternMatcher? = null
@@ -1366,6 +1443,34 @@ class AbpFilterEngine {
                 AbpPatternMatcher(literalNeedle = patternPart)
             } else {
                 AbpPatternMatcher(abpGlob = patternPart)
+            }
+        }
+
+        if (hasUnsupportedModifier && anchoredHost == null && includeDomains.isEmpty()) {
+            return null
+        }
+
+        // Guard against unscoped wildcards or overly short/scheme-only patterns that could block normal CSS/JS
+        if (anchoredHost == null && matcher == null) {
+            if (includeDomains.isEmpty() || (types.isEmpty() && thirdParty != true)) {
+                return null
+            }
+        }
+        if (anchoredHost == null && includeDomains.isEmpty()) {
+            val meaningful = patternPart
+                .removePrefix("||")
+                .removePrefix("|")
+                .removeSuffix("|")
+                .replace("https://", "", ignoreCase = true)
+                .replace("http://", "", ignoreCase = true)
+                .replace("://", "")
+                .filter { it != '*' && it != '^' && it != '|' }
+            val significantAlnum = meaningful.count { it.isLetterOrDigit() }
+            if (meaningful.length < 4 ||
+                significantAlnum < 3 ||
+                meaningful.lowercase(Locale.ROOT) in GENERIC_PATTERN_BLOCKLIST
+            ) {
+                return null
             }
         }
 
@@ -1514,6 +1619,27 @@ class AbpFilterEngine {
 
         private val NOISE_TOKENS = hashSetOf(
             "http", "https", "www", "com", "net", "org", "html", "htm", "php", "asp", "aspx", "jsp"
+        )
+
+        private val BARE_DANGEROUS_SELECTORS = hashSetOf(
+            "*", "html", "body", "head", "main", "header", "footer", "nav",
+            "section", "article", "aside", "div", "span", "p", "a", "img",
+            "ul", "ol", "li", "table", "tbody", "tr", "td", "th",
+            "script", "style", "link", "iframe", "video", "audio", "source",
+            "form", "input", "button", "select", "textarea", "label",
+            "#app", "#root", "#main", "#content", "#wrapper", "#container", "#page",
+            ".app", ".root", ".main", ".content", ".wrapper", ".container", ".page"
+        )
+
+        private val GENERIC_PATTERN_BLOCKLIST = hashSetOf(
+            ".com", ".com/", ".net", ".net/", ".org", ".org/",
+            ".css", ".js", ".mjs", ".json", ".html", ".htm", ".php", ".xml",
+            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".woff", ".woff2", ".ttf"
+        )
+
+        private val SAFE_QUERY_PARAMS = hashSetOf(
+            "url", "src", "ref", "tab", "page", "view", "type", "mode", "lang",
+            "sort", "next", "redirect", "token", "code", "state", "query", "search"
         )
 
         fun normalizeHost(host: String?): String? {

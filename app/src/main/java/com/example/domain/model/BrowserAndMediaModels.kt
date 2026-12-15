@@ -76,7 +76,8 @@ data class BrowserTab(
     val isLoading: Boolean = false,
     val progress: Int = 0,
     val canGoBack: Boolean = false,
-    val canGoForward: Boolean = false
+    val canGoForward: Boolean = false,
+    val parentTabId: String? = null
 )
 
 data class BookmarkItem(

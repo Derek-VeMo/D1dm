@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -173,7 +174,18 @@ fun TabSwitcherSheet(
                 }
             }
 
+            val activeTabIndex = remember(tabs, activeTabId) {
+                tabs.indexOfFirst { it.id == activeTabId }.coerceAtLeast(0)
+            }
+            val listState = rememberLazyListState()
+            LaunchedEffect(Unit) {
+                if (activeTabIndex > 0) {
+                    listState.scrollToItem(activeTabIndex)
+                }
+            }
+
             LazyColumn(
+                state = listState,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(bottom = 24.dp)
             ) {

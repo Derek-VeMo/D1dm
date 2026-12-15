@@ -592,7 +592,128 @@ class StreamAndBrowserEngineTest {
         assertEquals("text/html", blocker.resolveBlockedResponseSpec(com.example.engine.browser.RequestResourceType.SUBDOCUMENT).first)
         assertEquals("application/json", blocker.resolveBlockedResponseSpec(com.example.engine.browser.RequestResourceType.XHR, "application/json").first)
     }
+
+    @Test
+    fun `abpFilterEngine ignores unsupported narrowing modifiers instead of breaking site css and js`() {
+        val blocker = AdBlocker()
+        blocker.reloadFilterPacks(
+            packRules = listOf(
+                "# Hash comment that must not become a rule",
+                "*${'$'}script,3p,from=bad.example",
+                "*${'$'}stylesheet,from=bad.example",
+                "*${'$'}3p,to=tracker.example",
+                "*${'$'}script,denyallow=good.example,from=news.example",
+                "*${'$'}badfilter",
+                "||cdn.jsdelivr.net^${'$'}badfilter",
+                "*${'$'}~script,domain=news.example",
+                "*${'$'}header=x-frame-options",
+                "|https://*${'$'}script,3p",
+                "*.css${'$'}3p",
+                "||example.com^${'$'}removeparam=ref",
+                "news.example#$#body { overflow: auto !important; }",
+                "@@||news.example^${'$'}generichide",
+                "##body",
+                "##*",
+                "##div",
+                "###app",
+                "##.container",
+                "/^https:\\/\\/adserv\\.[a-z]+\\.com\\/ad\\.js$/"
+            )
+        )
+
+        // Normal third-party & first-party CSS/JS/images on regular sites MUST NOT be blocked
+        assertFalse(
+            blocker.evaluateRequest(
+                requestUrl = "https://cdn.wikipedia.org/styles/main.css",
+                pageHost = "es.wikipedia.org",
+                resourceType = com.example.engine.browser.RequestResourceType.STYLESHEET
+            ).blocked
+        )
+        assertFalse(
+            blocker.evaluateRequest(
+                requestUrl = "https://stat.wikipedia.org/theme/main.css",
+                pageHost = "es.wikipedia.org",
+                resourceType = com.example.engine.browser.RequestResourceType.STYLESHEET
+            ).blocked
+        )
+        assertFalse(
+            blocker.evaluateRequest(
+                requestUrl = "https://unpkg.com/react/umd/react.production.min.js",
+                pageHost = "github.com",
+                resourceType = com.example.engine.browser.RequestResourceType.SCRIPT
+            ).blocked
+        )
+        assertFalse(
+            blocker.evaluateRequest(
+                requestUrl = "https://cdn.jsdelivr.net/npm/app.js",
+                pageHost = "github.com",
+                resourceType = com.example.engine.browser.RequestResourceType.SCRIPT
+            ).blocked
+        )
+
+        // Domain-scoped $from= rules STILL block on their target domain, and bare regexes with $ still work
+        assertTrue(
+            blocker.evaluateRequest(
+                requestUrl = "https://cdn.other.com/ad.js",
+                pageHost = "bad.example",
+                resourceType = com.example.engine.browser.RequestResourceType.SCRIPT
+            ).blocked
+        )
+        assertTrue(
+            blocker.evaluateRequest(
+                requestUrl = "https://adserv.tracker.com/ad.js",
+                pageHost = "github.com",
+                resourceType = com.example.engine.browser.RequestResourceType.SCRIPT
+            ).blocked
+        )
+
+        // Dangerous bare cosmetic selectors must be rejected
+        val css = blocker.getCosmeticCssForHost("github.com")
+        assertFalse(css.contains("body{"))
+        assertFalse(css.contains("*{"))
+        assertFalse(css.contains("#app"))
+        assertFalse(css.contains(".container"))
+
+        // Domain-scoped $removeparam must not strip safe query params like ref= globally
+        val cleaned = blocker.stripTrackingParams("https://github.com/org/repo?ref=main&utm_source=share", "github.com")
+        assertEquals("https://github.com/org/repo?ref=main", cleaned)
+    }
+
+    @Test
+    fun `browserViewModel inserts background and child tabs downward below active tab in FIFO order`() {
+        val t0 = com.example.domain.model.BrowserTab(id = "t0", title = "T0", url = "https://t0.example")
+        val t1 = com.example.domain.model.BrowserTab(id = "t1", title = "T1", url = "https://t1.example")
+        val t2 = com.example.domain.model.BrowserTab(id = "t2", title = "T2", url = "https://t2.example")
+
+        var tabs = listOf(t0, t1, t2)
+
+        val bgA = com.example.domain.model.BrowserTab(id = "a", title = "A", url = "https://a.example", parentTabId = "t0")
+        tabs = com.example.ui.browser.BrowserViewModel.insertTabDownward(tabs, bgA, "t0")
+        assertEquals(listOf("t0", "a", "t1", "t2"), tabs.map { it.id })
+
+        // Second background tab from T0 must go BELOW A (downward FIFO), never above A
+        val bgB = com.example.domain.model.BrowserTab(id = "b", title = "B", url = "https://b.example", parentTabId = "t0")
+        tabs = com.example.ui.browser.BrowserViewModel.insertTabDownward(tabs, bgB, "t0")
+        assertEquals(listOf("t0", "a", "b", "t1", "t2"), tabs.map { it.id })
+
+        // Grandchild tab opened from A goes below A and above B
+        val childA1 = com.example.domain.model.BrowserTab(id = "a1", title = "A1", url = "https://a1.example", parentTabId = "a")
+        tabs = com.example.ui.browser.BrowserViewModel.insertTabDownward(tabs, childA1, "a")
+        assertEquals(listOf("t0", "a", "a1", "b", "t1", "t2"), tabs.map { it.id })
+
+        // Third tab from T0 still goes below all existing descendants of T0 and above T1
+        val bgC = com.example.domain.model.BrowserTab(id = "c", title = "C", url = "https://c.example", parentTabId = "t0")
+        tabs = com.example.ui.browser.BrowserViewModel.insertTabDownward(tabs, bgC, "t0")
+        assertEquals(listOf("t0", "a", "a1", "b", "c", "t1", "t2"), tabs.map { it.id })
+
+        // Closing active tab selects the next downward tab, or wraps FIFO to oldest when closing the last tab
+        val remainingAfterCloseA = tabs.filterNot { it.id == "a" }
+        assertEquals("a1", com.example.ui.browser.BrowserViewModel.selectNextTabAfterClose(remainingAfterCloseA, 1).id)
+        val remainingAfterCloseT2 = tabs.filterNot { it.id == "t2" }
+        assertEquals("t0", com.example.ui.browser.BrowserViewModel.selectNextTabAfterClose(remainingAfterCloseT2, tabs.lastIndex).id)
+    }
 }
+
 
 
 

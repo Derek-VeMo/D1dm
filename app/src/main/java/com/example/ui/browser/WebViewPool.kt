@@ -82,9 +82,11 @@ class WebViewPool(
                 object : ServiceWorkerClient() {
                     override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
                         val reqUrl = request.url?.toString() ?: return null
-                        if (isAdBlockEnabled() && adBlocker.shouldBlock(reqUrl, null)) {
+                        val resType = inferResourceType(request, reqUrl)
+                        if (isAdBlockEnabled() && adBlocker.evaluateRequest(reqUrl, null, resType).blocked) {
                             onAdBlocked()
-                            return adBlocker.emptyBlockedResponse(isHtmlDocument = false)
+                            val accept = request.requestHeaders["Accept"]
+                            return adBlocker.emptyBlockedResponse(resType, accept)
                         }
                         return null
                     }

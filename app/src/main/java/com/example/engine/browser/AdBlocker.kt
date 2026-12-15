@@ -715,11 +715,14 @@ class AdBlocker(
         val host = extractHostLower(requestUrl) ?: return AdBlockDecision(blocked = false)
         if (isAllowlistedHost(host)) return AdBlockDecision(blocked = false)
 
-        val isExplicitAdHost = isHostBlocked(host) || hasAdSubdomainLabel(host) || blockedHostKeywords.any { host.contains(it) }
+        val isExplicitAdDomain = isHostBlocked(host) || blockedHostKeywords.any { host.contains(it) }
+        if (resourceType == RequestResourceType.STYLESHEET && !isExplicitAdDomain) {
+            return AdBlockDecision(blocked = false)
+        }
+        val isExplicitAdHost = isExplicitAdDomain || hasAdSubdomainLabel(host)
         if (!isExplicitAdHost && (resourceType == RequestResourceType.DOCUMENT ||
             resourceType == RequestResourceType.SUBDOCUMENT ||
-            resourceType == RequestResourceType.SCRIPT ||
-            resourceType == RequestResourceType.STYLESHEET
+            resourceType == RequestResourceType.SCRIPT
         )) {
             return AdBlockDecision(blocked = false)
         }

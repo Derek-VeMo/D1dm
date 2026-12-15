@@ -277,7 +277,12 @@ class BrowserViewModel(
         }
     }
 
-    fun createTab(isIncognito: Boolean, initialUrl: String = HOME_URL, onWebViewCleanup: (String, Boolean) -> Unit = { _, _ -> }) {
+    fun createTab(
+        isIncognito: Boolean,
+        initialUrl: String = HOME_URL,
+        openBelowActive: Boolean = initialUrl != HOME_URL,
+        onWebViewCleanup: (String, Boolean) -> Unit = { _, _ -> }
+    ) {
         val currentTabs = _tabs.value
         val MAX_TABS = 25
         if (currentTabs.size >= MAX_TABS) {
@@ -286,13 +291,21 @@ class BrowserViewModel(
                 closeTab(oldest.id, onWebViewCleanup)
             }
         }
+        val anchorId = if (openBelowActive) _activeTabId.value.takeIf { it.isNotBlank() } else null
         val newTab = BrowserTab(
             id = UUID.randomUUID().toString(),
             title = if (isIncognito) "Incógnito" else "Inicio",
             url = initialUrl,
-            isIncognito = isIncognito
+            isIncognito = isIncognito,
+            parentTabId = anchorId
         )
-        _tabs.update { it + newTab }
+        _tabs.update { list ->
+            if (anchorId != null) {
+                insertTabDownward(list, newTab, anchorId)
+            } else {
+                list + newTab
+            }
+        }
         _activeTabId.value = newTab.id
         _addressInput.value = if (initialUrl == HOME_URL) "" else initialUrl
         persistNormalTabs()
@@ -312,17 +325,18 @@ class BrowserViewModel(
                 closeTab(oldest.id, onWebViewCleanup)
             }
         }
+        val anchorId = _activeTabId.value.takeIf { it.isNotBlank() }
         val newTab = BrowserTab(
             id = UUID.randomUUID().toString(),
             title = url.substringAfter("://").substringBefore('/').ifBlank { "Pestaña" },
             url = url,
             isIncognito = isIncognito,
-            isLoading = true
+            isLoading = true,
+            parentTabId = anchorId
         )
-        val activeIndex = _tabs.value.indexOfFirst { it.id == _activeTabId.value }
         _tabs.update { list ->
-            if (activeIndex >= 0 && activeIndex < list.size) {
-                list.toMutableList().apply { add(activeIndex + 1, newTab) }
+            if (anchorId != null) {
+                insertTabDownward(list, newTab, anchorId)
             } else {
                 list + newTab
             }
@@ -377,6 +391,7 @@ class BrowserViewModel(
         _autofillByTab.update { it - tabId }
         onWebViewCleanup(tabId, closing.isIncognito)
 
+        val closedIndex = currentList.indexOfFirst { it.id == tabId }
         val remaining = currentList.filterNot { it.id == tabId }
         if (remaining.isEmpty()) {
             val fresh = BrowserTab(
@@ -391,8 +406,8 @@ class BrowserViewModel(
         } else {
             _tabs.value = remaining
             if (_activeTabId.value == tabId) {
-                // FIFO tab selection: pick the oldest remaining tab (first in queue order) instead of LIFO last tab
-                val next = remaining.firstOrNull() ?: remaining.last()
+                // FIFO / downward progression: move to the next tab below the closed one, wrapping to oldest tab
+                val next = selectNextTabAfterClose(remaining, closedIndex)
                 _activeTabId.value = next.id
                 _addressInput.value = if (next.url == HOME_URL) "" else next.url
             }
@@ -1013,6 +1028,44 @@ class BrowserViewModel(
 
     companion object {
         const val HOME_URL = "about:d1dm"
+
+        /**
+         * Inserts [newTab] downward below [anchorTabId] in FIFO order:
+         * after [anchorTabId] and after all consecutive descendant tabs already opened from it,
+         * never above [anchorTabId] and never before earlier child tabs.
+         */
+        fun insertTabDownward(
+            tabs: List<BrowserTab>,
+            newTab: BrowserTab,
+            anchorTabId: String
+        ): List<BrowserTab> {
+            val anchorIdx = tabs.indexOfFirst { it.id == anchorTabId }
+            if (anchorIdx < 0) return tabs + newTab
+
+            val descendantIds = hashSetOf(anchorTabId)
+            var insertIdx = anchorIdx + 1
+            while (insertIdx < tabs.size) {
+                val candidate = tabs[insertIdx]
+                if (candidate.parentTabId != null && candidate.parentTabId in descendantIds) {
+                    descendantIds.add(candidate.id)
+                    insertIdx++
+                } else {
+                    break
+                }
+            }
+            return tabs.toMutableList().apply { add(insertIdx, newTab) }
+        }
+
+        fun selectNextTabAfterClose(
+            remaining: List<BrowserTab>,
+            closedIndex: Int
+        ): BrowserTab {
+            return if (closedIndex in remaining.indices) {
+                remaining[closedIndex]
+            } else {
+                remaining.first()
+            }
+        }
 
         fun resolveUserInputToUrl(input: String, searchTemplate: String): String {
             var trimmed = input.trim()
