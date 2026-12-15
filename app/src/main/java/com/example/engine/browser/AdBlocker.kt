@@ -622,6 +622,12 @@ class AdBlocker(
         isIncognito: Boolean = false
     ): String = abpEngine.getCosmeticCssForHost(pageHost, tabId, isIncognito)
 
+    fun getProceduralCosmeticJsForHost(
+        pageHost: String?,
+        tabId: String? = null,
+        isIncognito: Boolean = false
+    ): String = abpEngine.getProceduralCosmeticJsForHost(pageHost, tabId, isIncognito)
+
     fun getScriptletJsForHost(
         pageHost: String?,
         tabId: String? = null,
@@ -730,7 +736,18 @@ class AdBlocker(
             isHostBlocked(host) -> "||$host^"
             hasAdSubdomainLabel(host) -> "[subdominio-ad] ||$host^"
             blockedHostKeywords.any { host.contains(it) } -> "[host-ad] $host"
-            pathAndQuery.length >= 4 && (pathAndQuery.contains("aclk") || pathAndQuery.contains("pagead") || pathAndQuery.contains("adservice") || pathAndQuery.contains("popunder") || pathAndQuery.contains("ads")) -> {
+            pathAndQuery.length >= 4 && (
+                pathAndQuery.contains("/aclk") ||
+                    pathAndQuery.contains("/pagead") ||
+                    pathAndQuery.contains("/adservice") ||
+                    pathAndQuery.contains("/popunder") ||
+                    pathAndQuery.contains("/ads.") ||
+                    pathAndQuery.contains("/ads/") ||
+                    pathAndQuery.contains("/ad_") ||
+                    pathAndQuery.contains("/adframe") ||
+                    pathAndQuery.contains("/vast.xml") ||
+                    pathAndQuery.contains("/vmap.xml")
+                ) -> {
                 blockedPathRegex.find(pathAndQuery)?.value?.let { "*$it*" }
             }
             else -> null
@@ -877,20 +894,56 @@ class AdBlocker(
     }
 
     fun emptyBlockedResponse(isHtmlDocument: Boolean = false): WebResourceResponse {
-        val mime = if (isHtmlDocument) "text/html" else "text/plain"
-        val bodyBytes = if (isHtmlDocument) EMPTY_BLOCKED_HTML_BYTES else EMPTY_BYTES
+        val type = if (isHtmlDocument) RequestResourceType.SUBDOCUMENT else RequestResourceType.OTHER
+        return emptyBlockedResponse(type, null)
+    }
+
+    fun resolveBlockedResponseSpec(
+        resourceType: RequestResourceType,
+        acceptHeader: String? = null
+    ): Triple<String, String?, ByteArray> {
+        val isHtml = resourceType == RequestResourceType.SUBDOCUMENT ||
+            resourceType == RequestResourceType.DOCUMENT ||
+            acceptHeader?.contains("text/html", ignoreCase = true) == true
+        return when {
+            isHtml -> Triple("text/html", "utf-8", EMPTY_BLOCKED_HTML_BYTES)
+            resourceType == RequestResourceType.IMAGE -> Triple("image/gif", null, TRANSPARENT_1X1_GIF)
+            resourceType == RequestResourceType.SCRIPT -> Triple("application/javascript", "utf-8", EMPTY_JS_BYTES)
+            resourceType == RequestResourceType.STYLESHEET -> Triple("text/css", "utf-8", EMPTY_BYTES)
+            resourceType == RequestResourceType.XHR &&
+                acceptHeader?.contains("json", ignoreCase = true) == true -> Triple("application/json", "utf-8", EMPTY_JSON_BYTES)
+            else -> Triple("text/plain", "utf-8", EMPTY_BYTES)
+        }
+    }
+
+    fun emptyBlockedResponse(
+        resourceType: RequestResourceType,
+        acceptHeader: String? = null
+    ): WebResourceResponse {
+        val (mime, encoding, bytes) = resolveBlockedResponseSpec(resourceType, acceptHeader)
         return WebResourceResponse(
             mime,
-            "utf-8",
+            encoding,
             200,
             "OK",
             CORS_HEADERS,
-            ByteArrayInputStream(bodyBytes)
+            ByteArrayInputStream(bytes)
         )
     }
 
     companion object {
         private val EMPTY_BYTES = ByteArray(0)
+        private val EMPTY_JS_BYTES = "/* blocked */".toByteArray()
+        private val EMPTY_JSON_BYTES = "{}".toByteArray()
+        // 1x1 transparent GIF (prevents broken image placeholders & fires clean onload in WebView)
+        private val TRANSPARENT_1X1_GIF = byteArrayOf(
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00,
+            0x01, 0x00, 0x80.toByte(), 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xff.toByte(), 0xff.toByte(), 0xff.toByte(), 0x21, 0xf9.toByte(), 0x04,
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00,
+            0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02,
+            0x02, 0x44, 0x01, 0x00, 0x3b
+        )
         private val EMPTY_BLOCKED_HTML_BYTES =
             "<!doctype html><html><head><style>html,body{display:none!important;margin:0;padding:0;height:0;overflow:hidden;background:transparent!important;}</style></head><body></body></html>"
                 .toByteArray()
@@ -1415,13 +1468,16 @@ class AdBlocker(
                     return !!(el.closest && el.closest('.vjs-control-bar, .plyr__controls, .jw-controls, .ytp-chrome-bottom, .ytp-chrome-top'));
                 }
 
+                var checkedOverlays = typeof WeakSet === 'function' ? new WeakSet() : null;
+
                 function neutralizeTransparentOverlays() {
                     try {
+                        var videos = document.querySelectorAll('video');
+                        var hasVideo = videos.length > 0;
                         var vw = window.innerWidth || 360;
                         var vh = window.innerHeight || 640;
-                        var videos = document.querySelectorAll('video');
                         var videoRects = [];
-                        for (var v = 0; v < videos.length && v < 8; v++) {
+                        for (var v = 0; v < videos.length && v < 6; v++) {
                             var vr = videos[v].getBoundingClientRect();
                             if (vr.width > 120 && vr.height > 80) {
                                 videoRects.push(vr);
@@ -1429,35 +1485,42 @@ class AdBlocker(
                         }
 
                         var candidateSet = [];
-                        var seen = [];
+                        var seenSet = typeof Set === 'function' ? new Set() : null;
                         function addCandidate(node) {
-                            if (!node || node.__d1dmHidden || seen.indexOf(node) !== -1) return;
-                            seen.push(node);
+                            if (!node || node.__d1dmHidden) return;
+                            if (checkedOverlays && checkedOverlays.has(node)) return;
+                            if (seenSet) {
+                                if (seenSet.has(node)) return;
+                                seenSet.add(node);
+                            }
                             candidateSet.push(node);
                         }
 
                         var baseNodes = document.querySelectorAll(
-                            'body > div, body > a, body > aside, body > section, a[target="_blank"], ' +
-                            '[class*="overlay" i], [class*="pop" i], [class*="interstitial" i], [id*="overlay" i], [id*="pop" i], ' +
-                            'div[style*="fixed"], div[style*="absolute"], div[style*="z-index"], aside[style*="fixed"]'
+                            'body > div[style*="fixed"], body > a[target="_blank"], body > aside[style*="fixed"], ' +
+                            '[class*="overlay" i], [class*="interstitial" i], [id*="overlay" i], ' +
+                            'div[style*="z-index"]'
                         );
-                        for (var i = 0; i < baseNodes.length && i < 120; i++) addCandidate(baseNodes[i]);
+                        for (var i = 0; i < baseNodes.length && i < 60; i++) addCandidate(baseNodes[i]);
 
-                        for (var v2 = 0; v2 < videos.length && v2 < 5; v2++) {
-                            var p = videos[v2].parentElement;
-                            for (var d = 0; d < 2 && p && p !== document.body; d++) {
-                                var kids = p.children || [];
-                                for (var k = 0; k < kids.length && k < 20; k++) {
-                                    if (kids[k] !== videos[v2] && !kids[k].contains(videos[v2])) {
-                                        addCandidate(kids[k]);
+                        if (hasVideo) {
+                            for (var v2 = 0; v2 < videos.length && v2 < 4; v2++) {
+                                var p = videos[v2].parentElement;
+                                for (var d = 0; d < 2 && p && p !== document.body; d++) {
+                                    var kids = p.children || [];
+                                    for (var k = 0; k < kids.length && k < 15; k++) {
+                                        if (kids[k] !== videos[v2] && !kids[k].contains(videos[v2])) {
+                                            addCandidate(kids[k]);
+                                        }
                                     }
+                                    p = p.parentElement;
                                 }
-                                p = p.parentElement;
                             }
                         }
 
-                        for (var idx = 0; idx < candidateSet.length && idx < 150; idx++) {
+                        for (var idx = 0; idx < candidateSet.length && idx < 80; idx++) {
                             var el = candidateSet[idx];
+                            if (checkedOverlays) checkedOverlays.add(el);
                             if (isProtected(el) || isPlayerControlNode(el)) continue;
                             if (el.querySelector && el.querySelector('video, .vjs-control-bar, .plyr__controls, .jw-controls')) continue;
                             var cs = window.getComputedStyle(el);
@@ -1589,12 +1652,27 @@ class AdBlocker(
 
                 if (window.MutationObserver && !window.__d1dmAdObserver) {
                     var timer = null;
-                    window.__d1dmAdObserver = new MutationObserver(function() {
+                    var scheduleSweep = function() {
                         if (timer) return;
                         timer = setTimeout(function() {
                             timer = null;
-                            sweepAdNodes();
-                        }, 800);
+                            if (typeof requestIdleCallback === 'function') {
+                                requestIdleCallback(sweepAdNodes, { timeout: 600 });
+                            } else {
+                                sweepAdNodes();
+                            }
+                        }, 1100);
+                    };
+                    window.__d1dmAdObserver = new MutationObserver(function(mutations) {
+                        for (var m = 0; m < mutations.length; m++) {
+                            var added = mutations[m].addedNodes;
+                            for (var n = 0; n < added.length; n++) {
+                                if (added[n].nodeType === 1) {
+                                    scheduleSweep();
+                                    return;
+                                }
+                            }
+                        }
                     });
                     var rootNode = document.documentElement || document.body;
                     if (rootNode) {
@@ -1690,6 +1768,12 @@ class AdBlocker(
                                     };
                                     if (document.head || document.documentElement) applyCss();
                                     document.addEventListener('DOMContentLoaded', applyCss, { once: true });
+                                }
+                            }
+                            if (bridge && typeof bridge.getProceduralCosmeticJs === 'function') {
+                                var procJs = bridge.getProceduralCosmeticJs(host);
+                                if (procJs) {
+                                    try { (0, eval)(procJs); } catch (e) {}
                                 }
                             }
                             var runCosmetic = function() {

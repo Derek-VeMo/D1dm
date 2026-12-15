@@ -557,6 +557,41 @@ class StreamAndBrowserEngineTest {
                 tempDir.deleteRecursively()
             }
         }
+
+    @Test
+    fun `abpEngine supports 1DM hosts format, token-indexed rules, procedural cosmetics, and MIME-aware responses`() {
+        val blocker = AdBlocker()
+        blocker.reloadFilterPacks(
+            packRules = listOf(
+                "0.0.0.0 metrics-host.example",
+                "127.0.0.1 popup-host.example",
+                "||cdn.example.org/banner_*.js\$script,third-party",
+                "/promo/interstitial_*^",
+                "news.example##.feed-card:has-text(Sponsored)",
+                "news.example##.ad-badge:upward(2)"
+            )
+        )
+
+        assertTrue(blocker.shouldBlock("https://sub.metrics-host.example/pixel.gif", "news.example"))
+        assertTrue(blocker.shouldBlock("https://popup-host.example/offer", "news.example"))
+        assertTrue(
+            blocker.evaluateRequest(
+                requestUrl = "https://cdn.example.org/banner_top.js",
+                pageHost = "news.example",
+                resourceType = com.example.engine.browser.RequestResourceType.SCRIPT
+            ).blocked
+        )
+        assertTrue(blocker.shouldBlock("https://other.example/promo/interstitial_mobile.html", "news.example"))
+
+        val procJs = blocker.getProceduralCosmeticJsForHost("news.example")
+        assertTrue(procJs.contains("HAS_TEXT"))
+        assertTrue(procJs.contains("UPWARD"))
+
+        assertEquals("image/gif", blocker.resolveBlockedResponseSpec(com.example.engine.browser.RequestResourceType.IMAGE).first)
+        assertEquals("application/javascript", blocker.resolveBlockedResponseSpec(com.example.engine.browser.RequestResourceType.SCRIPT).first)
+        assertEquals("text/html", blocker.resolveBlockedResponseSpec(com.example.engine.browser.RequestResourceType.SUBDOCUMENT).first)
+        assertEquals("application/json", blocker.resolveBlockedResponseSpec(com.example.engine.browser.RequestResourceType.XHR, "application/json").first)
+    }
 }
 
 

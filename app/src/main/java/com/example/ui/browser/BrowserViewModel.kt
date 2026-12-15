@@ -277,7 +277,15 @@ class BrowserViewModel(
         }
     }
 
-    fun createTab(isIncognito: Boolean, initialUrl: String = HOME_URL) {
+    fun createTab(isIncognito: Boolean, initialUrl: String = HOME_URL, onWebViewCleanup: (String, Boolean) -> Unit = { _, _ -> }) {
+        val currentTabs = _tabs.value
+        val MAX_TABS = 25
+        if (currentTabs.size >= MAX_TABS) {
+            val oldest = currentTabs.firstOrNull()
+            if (oldest != null) {
+                closeTab(oldest.id, onWebViewCleanup)
+            }
+        }
         val newTab = BrowserTab(
             id = UUID.randomUUID().toString(),
             title = if (isIncognito) "Incógnito" else "Inicio",
@@ -294,8 +302,16 @@ class BrowserViewModel(
         }
     }
 
-    fun createBackgroundTab(url: String, isIncognito: Boolean = false) {
+    fun createBackgroundTab(url: String, isIncognito: Boolean = false, onWebViewCleanup: (String, Boolean) -> Unit = { _, _ -> }) {
         if (url.isBlank() || url == HOME_URL) return
+        val currentTabs = _tabs.value
+        val MAX_TABS = 25
+        if (currentTabs.size >= MAX_TABS) {
+            val oldest = currentTabs.firstOrNull()
+            if (oldest != null) {
+                closeTab(oldest.id, onWebViewCleanup)
+            }
+        }
         val newTab = BrowserTab(
             id = UUID.randomUUID().toString(),
             title = url.substringAfter("://").substringBefore('/').ifBlank { "Pestaña" },
@@ -375,7 +391,8 @@ class BrowserViewModel(
         } else {
             _tabs.value = remaining
             if (_activeTabId.value == tabId) {
-                val next = remaining.last()
+                // FIFO tab selection: pick the oldest remaining tab (first in queue order) instead of LIFO last tab
+                val next = remaining.firstOrNull() ?: remaining.last()
                 _activeTabId.value = next.id
                 _addressInput.value = if (next.url == HOME_URL) "" else next.url
             }

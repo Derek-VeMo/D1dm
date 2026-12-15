@@ -2,6 +2,9 @@ package com.example.engine.browser
 
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -111,11 +114,12 @@ class FilterListManager(
         var allSucceeded = true
         try {
             val enabledIds = _listsState.value.filter { it.enabled }.map { it.id }
-            for (id in enabledIds) {
-                if (!fetchAndPersistList(id)) {
-                    allSucceeded = false
-                }
+            val results = coroutineScope {
+                enabledIds.map { id ->
+                    async { fetchAndPersistList(id) }
+                }.awaitAll()
             }
+            allSucceeded = results.all { it }
             val combined = ioMutex.withLock {
                 loadEnabledRulesLocked(_listsState.value)
             }

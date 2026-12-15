@@ -1,5 +1,6 @@
 package com.example.ui.settings
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -453,9 +454,11 @@ fun SettingsScreen(
 
                 HorizontalDivider()
 
-                var showFilterLists by remember { mutableStateOf(false) }
+                var showFilterListsDialog by remember { mutableStateOf(false) }
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showFilterListsDialog = true },
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -468,114 +471,25 @@ fun SettingsScreen(
                         )
                     }
                     TextButton(
-                        onClick = { showFilterLists = !showFilterLists },
+                        onClick = { showFilterListsDialog = true },
                         modifier = Modifier.testTag("settings_toggle_filter_lists_button")
                     ) {
-                        Text(if (showFilterLists) "Ocultar" else "Gestionar")
+                        Text("Gestionar")
                     }
                 }
 
-                if (showFilterLists) {
-                    val dateFmt = remember { SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()) }
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        filterListsState.forEach { listState ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .padding(end = 8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Text(
-                                            text = listState.id.title,
-                                            style = MaterialTheme.typography.bodyMedium
-                                        )
-                                        Surface(
-                                            color = MaterialTheme.colorScheme.surfaceVariant,
-                                            shape = MaterialTheme.shapes.extraSmall
-                                        ) {
-                                            Text(
-                                                text = listState.id.licenseName,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                            )
-                                        }
-                                    }
-                                    Text(
-                                        text = listState.id.description,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    val metaLine = buildString {
-                                        if (listState.ruleCount > 0) {
-                                            append("${listState.ruleCount} reglas")
-                                        } else {
-                                            append("Sin caché descargada")
-                                        }
-                                        if (listState.lastUpdatedMs > 0L) {
-                                            append(" • Act. ${dateFmt.format(Date(listState.lastUpdatedMs))}")
-                                        }
-                                    }
-                                    Text(
-                                        text = metaLine,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                    listState.lastError?.let { err ->
-                                        Text(
-                                            text = "Error: $err",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.error
-                                        )
-                                    }
-                                }
-                                if (listState.isUpdating) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(20.dp),
-                                        strokeWidth = 2.dp
-                                    )
-                                } else {
-                                    Switch(
-                                        checked = listState.enabled,
-                                        onCheckedChange = { enabled ->
-                                            viewModel.toggleFilterList(listState.id, enabled)
-                                        },
-                                        modifier = Modifier.testTag("settings_filter_list_switch_${listState.id.id}")
-                                    )
-                                }
-                            }
-                        }
-
-                        OutlinedButton(
-                            onClick = viewModel::updateFilterListsNow,
-                            enabled = !isUpdatingFilterLists,
-                            modifier = Modifier.testTag("settings_update_filter_lists_button")
-                        ) {
-                            if (isUpdatingFilterLists) {
-                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                Spacer(Modifier.width(8.dp))
-                                Text("Actualizando listas...")
-                            } else {
-                                Text("Actualizar listas ahora")
-                            }
-                        }
-
-                        Text(
-                            text = "Atribución: Listas EasyList/EasyPrivacy/uBO bajo GPL-3.0 / CC BY-SA 3.0; listas de compatibilidad Brave bajo MPL-2.0.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                if (showFilterListsDialog) {
+                    FilterListsAndLicensesDialog(
+                        filterLists = filterListsState,
+                        isUpdating = isUpdatingFilterLists,
+                        engineRuleStats = engineRuleStats,
+                        onToggleList = { id, enabled -> viewModel.toggleFilterList(id, enabled) },
+                        onUpdateNow = viewModel::updateFilterListsNow,
+                        onDismiss = { showFilterListsDialog = false }
+                    )
                 }
+
+
             }
         }
 

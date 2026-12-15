@@ -40,6 +40,22 @@ enum class FilterListId(
         licenseName = "MPL-2.0",
         defaultEnabled = true
     ),
+    UBLOCK_QUICK_FIXES(
+        id = "ublock_quick_fixes",
+        title = "uBlock Quick Fixes",
+        description = "Parches rápidos contra anuncios en streaming, YouTube y reproductores.",
+        downloadUrl = "https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt",
+        licenseName = "GPL-3.0",
+        defaultEnabled = true
+    ),
+    PETER_LOWE(
+        id = "peter_lowe",
+        title = "Peter Lowe Hosts",
+        description = "Lista compacta de servidores de anuncios y rastreo estilo 1DM/Brave.",
+        downloadUrl = "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext",
+        licenseName = "ISC",
+        defaultEnabled = true
+    ),
     SPANISH_REGIONAL(
         id = "spanish_regional",
         title = "EasyList Español",

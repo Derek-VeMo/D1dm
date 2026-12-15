@@ -1005,27 +1005,27 @@ object JsBridgeScripts {
 
                 window.__d1dmClampMobileLayout = clampOverflowingNodes;
 
-                if (!window.__d1dmMobileGuardInit) {
-                    window.__d1dmMobileGuardInit = true;
-                    var rafPending = false;
-                    var scheduleSnap = function() {
-                        if (rafPending) return;
-                        rafPending = true;
-                        requestAnimationFrame(function() {
-                            rafPending = false;
-                            snapHorizontalDrift();
-                        });
-                    };
-                    window.addEventListener('scroll', scheduleSnap, { passive: true });
-                    window.addEventListener('resize', function() {
-                        setTimeout(clampOverflowingNodes, 80);
-                    }, { passive: true });
-                    document.addEventListener('DOMContentLoaded', clampOverflowingNodes);
+                if (window.__d1dmMobileGuardInit) {
+                    return;
                 }
+                window.__d1dmMobileGuardInit = true;
+                var rafPending = false;
+                var scheduleSnap = function() {
+                    if (rafPending) return;
+                    rafPending = true;
+                    requestAnimationFrame(function() {
+                        rafPending = false;
+                        snapHorizontalDrift();
+                    });
+                };
+                window.addEventListener('scroll', scheduleSnap, { passive: true });
+                window.addEventListener('resize', function() {
+                    setTimeout(clampOverflowingNodes, 80);
+                }, { passive: true });
+                document.addEventListener('DOMContentLoaded', clampOverflowingNodes);
 
                 clampOverflowingNodes();
-                setTimeout(clampOverflowingNodes, 450);
-                setTimeout(clampOverflowingNodes, 1500);
+                setTimeout(clampOverflowingNodes, 550);
             } catch (e) {}
         })();
     """.trimIndent()

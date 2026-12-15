@@ -56,26 +56,215 @@ data class AdBlockDecision(
     val cspPolicy: String? = null
 )
 
+enum class ProceduralActionType {
+    HAS_TEXT,
+    UPWARD,
+    REMOVE,
+    STYLE
+}
+
+data class ProceduralCosmeticRule(
+    val selector: String,
+    val action: ProceduralActionType,
+    val arg: String,
+    val includeDomains: Set<String>,
+    val excludeDomains: Set<String>
+)
+
 private data class CompiledAbpRule(
     val rawRule: String,
     val isException: Boolean,
     val anchoredHost: String?,
-    val regex: Regex?,
-    val literalNeedle: String?,
+    val patternMatcher: AbpPatternMatcher?,
     val thirdPartyOnly: Boolean?,
     val resourceTypes: Set<RequestResourceType>,
     val includeDomains: Set<String>,
     val excludeDomains: Set<String>,
     val category: BlockCategory,
-    val cspPolicy: String? = null
+    val cspPolicy: String? = null,
+    val indexTokens: List<String> = emptyList()
 )
 
 /**
- * In-process ABP/uBO rule compiler and microsecond request evaluator with:
- * - ||, ^, @@, $third-party, $script, $xmlhttprequest, $document, $subdocument, $domain, $removeparam, $csp
- * - O(1) host-suffix hash buckets + compiled fallback patterns
- * - Auth & payment gateway compatibility allowlist
- * - Per-tab isolation, per-domain pause, and bounded ring-buffer debug console
+ * Zero-regex fast ABP pattern matcher supporting:
+ * - Literal substrings
+ * - `||` domain-anchored patterns, `|` start/end anchors
+ * - `*` wildcards and `^` ABP separator anchors
+ * Falls back to compiled [Regex] only for `/regex/` rules.
+ */
+private class AbpPatternMatcher(
+    val literalNeedle: String? = null,
+    val abpGlob: String? = null,
+    val regex: Regex? = null
+) {
+    fun matches(url: String): Boolean {
+        if (literalNeedle != null) {
+            return url.contains(literalNeedle, ignoreCase = true)
+        }
+        if (abpGlob != null) {
+            return matchAbpGlob(url, abpGlob)
+        }
+        if (regex != null) {
+            return regex.containsMatchIn(url)
+        }
+        return true
+    }
+
+    companion object {
+        fun matchAbpGlob(url: String, rawPattern: String): Boolean {
+            var p = rawPattern
+            var mustMatchDomainBoundary = false
+            var mustMatchStart = false
+            var mustMatchEnd = false
+
+            if (p.startsWith("||")) {
+                mustMatchDomainBoundary = true
+                p = p.substring(2)
+            } else if (p.startsWith("|")) {
+                mustMatchStart = true
+                p = p.substring(1)
+            }
+            if (p.endsWith("|")) {
+                mustMatchEnd = true
+                p = p.dropLast(1)
+            }
+
+            if (p.isEmpty()) return true
+
+            if (mustMatchStart) {
+                return matchAt(url, 0, p, 0, mustMatchEnd)
+            }
+
+            if (mustMatchDomainBoundary) {
+                val schemeIdx = url.indexOf("://")
+                val hostStart = if (schemeIdx >= 0) schemeIdx + 3 else 0
+                if (matchAt(url, hostStart, p, 0, mustMatchEnd)) return true
+                var dotIdx = url.indexOf('.', hostStart)
+                val pathLimit = findAuthorityEnd(url, hostStart)
+                while (dotIdx in hostStart until pathLimit) {
+                    if (matchAt(url, dotIdx + 1, p, 0, mustMatchEnd)) return true
+                    dotIdx = url.indexOf('.', dotIdx + 1)
+                }
+                return false
+            }
+
+            // Unanchored glob: find first char or try every offset (trimmed leading/trailing '*')
+            val trimmed = p.trim('*')
+            if (trimmed.isEmpty()) return true
+            val firstChar = trimmed[0]
+            val checkEnd = p.endsWith("*") && !mustMatchEnd
+            val effectiveEnd = mustMatchEnd && !p.endsWith("*")
+            if (firstChar != '^') {
+                val lowerFirst = firstChar.lowercaseChar()
+                val upperFirst = firstChar.uppercaseChar()
+                for (i in 0 until url.length) {
+                    val ch = url[i]
+                    if ((ch == lowerFirst || ch == upperFirst) &&
+                        matchAt(url, i, trimmed, 0, effectiveEnd)
+                    ) {
+                        return true
+                    }
+                }
+                return false
+            }
+            for (i in 0..url.length) {
+                if (matchAt(url, i, trimmed, 0, if (checkEnd) false else effectiveEnd)) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        private fun findAuthorityEnd(url: String, start: Int): Int {
+            for (i in start until url.length) {
+                val c = url[i]
+                if (c == '/' || c == '?' || c == '#') return i
+            }
+            return url.length
+        }
+
+        private fun isSeparator(c: Char): Boolean {
+            return !(c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' ||
+                c == '_' || c == '-' || c == '.' || c == '%')
+        }
+
+        private fun matchAt(
+            text: String,
+            tiStart: Int,
+            pat: String,
+            piStart: Int,
+            mustEnd: Boolean
+        ): Boolean {
+            var ti = tiStart
+            var pi = piStart
+            var starPi = -1
+            var starTi = -1
+
+            while (ti < text.length) {
+                if (pi == pat.length) {
+                    if (!mustEnd) return true
+                    if (starPi != -1) {
+                        pi = starPi + 1
+                        starTi++
+                        ti = starTi
+                        continue
+                    }
+                    return false
+                }
+                val pc = pat[pi]
+                when {
+                    pc == '*' -> {
+                        starPi = pi
+                        starTi = ti
+                        pi++
+                        continue
+                    }
+                    pc == '^' -> {
+                        if (isSeparator(text[ti])) {
+                            pi++
+                            ti++
+                            continue
+                        }
+                    }
+                    text[ti].equals(pc, ignoreCase = true) -> {
+                        pi++
+                        ti++
+                        continue
+                    }
+                }
+                if (starPi != -1) {
+                    pi = starPi + 1
+                    starTi++
+                    ti = starTi
+                } else {
+                    return false
+                }
+            }
+
+            while (pi < pat.length) {
+                val pc = pat[pi]
+                if (pc == '*') {
+                    pi++
+                } else if (pc == '^' && !mustEnd) {
+                    // '^' matches end-of-URL at text.length
+                    pi++
+                } else {
+                    break
+                }
+            }
+            if (pi < pat.length) return false
+            return !mustEnd || ti == text.length
+        }
+    }
+}
+
+/**
+ * High-performance Brave (`adblock-rust`) & 1DM-inspired in-process filter engine:
+ * - O(1) flat HashSet fast-path for pure domain & 1DM hosts-file rules (`0.0.0.0 domain`)
+ * - Rarest-token inverted bucket index (eliminates linear O(N) scan over general rules)
+ * - Zero-regex ABP glob & separator matcher (minimal memory & near-instant compilation)
+ * - CSS cosmetic hiding + procedural filters (`:has-text`, `:upward`, `:remove`, `:style`)
+ * - `$removeparam`, `$csp`, `@@` exceptions, `+js()` scriptlets, per-tab isolation & pause
  */
 class AbpFilterEngine {
 
@@ -96,19 +285,20 @@ class AbpFilterEngine {
     private val _engineRuleStats = MutableStateFlow(EngineRuleStats())
     val engineRuleStats: StateFlow<EngineRuleStats> = _engineRuleStats.asStateFlow()
 
+    private val logDequesByTab = ConcurrentHashMap<String, ArrayDeque<BlockedRequestLogEntry>>()
+    private val statsMutableByTab = ConcurrentHashMap<String, TabShieldStats>()
+
     @Volatile
     private var currentListRules: List<String> = emptyList()
 
     @Volatile
     private var currentCustomRules: List<String> = emptyList()
 
-    // Compiled rule stores swapped atomically on hot-reload
     @Volatile
     private var compiledIndex: RuleIndex = compileRules(DEFAULT_ABP_RULES).also {
         _engineRuleStats.value = it.stats
     }
 
-    // Small per-host negative/positive LRU cache bounded to avoid memory leaks in long sessions
     private val decisionCache = ConcurrentHashMap<String, AdBlockDecision>()
 
     private data class CosmeticRule(
@@ -124,15 +314,25 @@ class AbpFilterEngine {
     )
 
     private class RuleIndex(
+        // 1DM / Brave O(1) pure domain HashSets (zero CompiledAbpRule allocation)
+        val pureBlockHosts: Set<String>,
+        val pureBlock3pHosts: Set<String>,
+        val pureAllowHosts: Set<String>,
+        // Host-anchored rules with path/options
         val blockByHost: Map<String, List<CompiledAbpRule>>,
         val allowByHost: Map<String, List<CompiledAbpRule>>,
-        val generalBlockRules: List<CompiledAbpRule>,
-        val generalAllowRules: List<CompiledAbpRule>,
+        // Brave adblock-rust style rarest-token inverted buckets
+        val blockTokenBuckets: Map<String, List<CompiledAbpRule>>,
+        val allowTokenBuckets: Map<String, List<CompiledAbpRule>>,
+        // Tiny fallback for rules without >=3 char tokens (e.g., short/wildcard-only)
+        val fallbackBlockRules: List<CompiledAbpRule>,
+        val fallbackAllowRules: List<CompiledAbpRule>,
         val cspRules: List<CompiledAbpRule>,
         val removeParamNames: Set<String>,
         val genericCosmeticSelectors: List<String>,
         val cosmeticHideByDomain: Map<String, List<CosmeticRule>>,
         val cosmeticExceptByDomain: Map<String, List<String>>,
+        val proceduralCosmeticsByDomain: Map<String, List<ProceduralCosmeticRule>>,
         val genericScriptlets: List<ScriptletRule>,
         val scriptletsByDomain: Map<String, List<ScriptletRule>>,
         val scriptletExceptByDomain: Map<String, List<String>>,
@@ -212,12 +412,15 @@ class AbpFilterEngine {
     }
 
     fun clearTab(tabId: String) {
+        logDequesByTab.remove(tabId)
+        statsMutableByTab.remove(tabId)
         _logsByTab.update { it - tabId }
         _statsByTab.update { it - tabId }
         _incognitoPausedByTab.update { it - tabId }
     }
 
     fun clearTabLogs(tabId: String) {
+        logDequesByTab.remove(tabId)
         _logsByTab.update { it - tabId }
     }
 
@@ -241,20 +444,25 @@ class AbpFilterEngine {
             matchedRule = matchedRule,
             category = category
         )
-        _logsByTab.update { current ->
-            val prev = current[tabId].orEmpty()
-            val updated = (listOf(entry) + prev).take(MAX_LOGS_PER_TAB)
-            current + (tabId to updated)
-        }
-        _statsByTab.update { current ->
-            val prev = current[tabId] ?: TabShieldStats()
-            val next = when (category) {
-                BlockCategory.POPUP_REDIRECT -> prev.copy(blockedPopups = prev.blockedPopups + 1)
-                BlockCategory.PARAM_STRIP -> prev.copy(strippedParams = prev.strippedParams + 1)
-                else -> prev.copy(blockedAds = prev.blockedAds + 1)
+        val deque = logDequesByTab.getOrPut(tabId) { ArrayDeque(MAX_LOGS_PER_TAB + 2) }
+        val logSnapshot = synchronized(deque) {
+            deque.addFirst(entry)
+            while (deque.size > MAX_LOGS_PER_TAB) {
+                deque.removeLast()
             }
-            current + (tabId to next)
+            deque.toList()
         }
+        _logsByTab.update { current -> current + (tabId to logSnapshot) }
+
+        val nextStats = statsMutableByTab.compute(tabId) { _, prev ->
+            val base = prev ?: TabShieldStats()
+            when (category) {
+                BlockCategory.POPUP_REDIRECT -> base.copy(blockedPopups = base.blockedPopups + 1)
+                BlockCategory.PARAM_STRIP -> base.copy(strippedParams = base.strippedParams + 1)
+                else -> base.copy(blockedAds = base.blockedAds + 1)
+            }
+        }!!
+        _statsByTab.update { current -> current + (tabId to nextStats) }
     }
 
     fun evaluateRequest(
@@ -271,7 +479,7 @@ class AbpFilterEngine {
 
         val reqHost = extractHostLower(requestUrl) ?: return AdBlockDecision(blocked = false)
 
-        // Never block critical login/SSO/CAPTCHA/payment flows unless explicit ad path
+        // Never block critical login/SSO/CAPTCHA/payment flows
         if (matchesHostSet(reqHost, AUTH_AND_PAYMENT_ALLOWLIST)) {
             return AdBlockDecision(blocked = false)
         }
@@ -291,9 +499,41 @@ class AbpFilterEngine {
 
         val idx = compiledIndex
 
-        // 1. Check exception (@@) rules first
-        val allowCandidates = collectHostRules(reqHost, idx.allowByHost) + idx.generalAllowRules
-        for (rule in allowCandidates) {
+        // 0. O(1) pure allowlist domain check
+        val matchedPureAllow = findMatchingHostInSet(reqHost, idx.pureAllowHosts)
+        if (matchedPureAllow != null) {
+            val allowed = AdBlockDecision(blocked = false, matchedRule = "@@||$matchedPureAllow^")
+            cacheDecision(cacheKey, allowed)
+            return allowed
+        }
+
+        // 1. Check exception (@@) host-indexed + token-indexed + tiny fallback rules
+        val allowHostCandidates = collectHostRules(reqHost, idx.allowByHost)
+        for (rule in allowHostCandidates) {
+            if (matchesRule(rule, requestUrl, reqHost, cleanPageHost, isThirdParty, resourceType)) {
+                val allowed = AdBlockDecision(blocked = false, matchedRule = rule.rawRule)
+                cacheDecision(cacheKey, allowed)
+                return allowed
+            }
+        }
+        val urlTokens: List<String>? = if (idx.allowTokenBuckets.isNotEmpty() || idx.blockTokenBuckets.isNotEmpty()) {
+            extractUrlTokens(requestUrl)
+        } else {
+            null
+        }
+        if (urlTokens != null && idx.allowTokenBuckets.isNotEmpty()) {
+            for (token in urlTokens) {
+                val bucket = idx.allowTokenBuckets[token] ?: continue
+                for (rule in bucket) {
+                    if (matchesRule(rule, requestUrl, reqHost, cleanPageHost, isThirdParty, resourceType)) {
+                        val allowed = AdBlockDecision(blocked = false, matchedRule = rule.rawRule)
+                        cacheDecision(cacheKey, allowed)
+                        return allowed
+                    }
+                }
+            }
+        }
+        for (rule in idx.fallbackAllowRules) {
             if (matchesRule(rule, requestUrl, reqHost, cleanPageHost, isThirdParty, resourceType)) {
                 val allowed = AdBlockDecision(blocked = false, matchedRule = rule.rawRule)
                 cacheDecision(cacheKey, allowed)
@@ -301,7 +541,31 @@ class AbpFilterEngine {
             }
         }
 
-        // 2. Check host-indexed blocking rules
+        // 2. O(1) pure domain / 1DM hosts-file block check
+        val matchedPureBlock = findMatchingHostInSet(reqHost, idx.pureBlockHosts)
+        if (matchedPureBlock != null) {
+            val blocked = AdBlockDecision(
+                blocked = true,
+                matchedRule = "||$matchedPureBlock^",
+                category = categorizeHost(matchedPureBlock)
+            )
+            cacheDecision(cacheKey, blocked)
+            return blocked
+        }
+        if (isThirdParty) {
+            val matchedPure3p = findMatchingHostInSet(reqHost, idx.pureBlock3pHosts)
+            if (matchedPure3p != null) {
+                val blocked = AdBlockDecision(
+                    blocked = true,
+                    matchedRule = "||$matchedPure3p^\$third-party",
+                    category = categorizeHost(matchedPure3p)
+                )
+                cacheDecision(cacheKey, blocked)
+                return blocked
+            }
+        }
+
+        // 3. Check host-indexed blocking rules (rules with path or options)
         val hostRules = collectHostRules(reqHost, idx.blockByHost)
         for (rule in hostRules) {
             if (matchesRule(rule, requestUrl, reqHost, cleanPageHost, isThirdParty, resourceType)) {
@@ -315,8 +579,26 @@ class AbpFilterEngine {
             }
         }
 
-        // 3. Check general path/pattern blocking rules
-        for (rule in idx.generalBlockRules) {
+        // 4. Brave adblock-rust style token-bucket lookup (O(tokens) instead of O(15,000 rules))
+        if (urlTokens != null && idx.blockTokenBuckets.isNotEmpty()) {
+            for (token in urlTokens) {
+                val bucket = idx.blockTokenBuckets[token] ?: continue
+                for (rule in bucket) {
+                    if (matchesRule(rule, requestUrl, reqHost, cleanPageHost, isThirdParty, resourceType)) {
+                        val blocked = AdBlockDecision(
+                            blocked = true,
+                            matchedRule = rule.rawRule,
+                            category = rule.category
+                        )
+                        cacheDecision(cacheKey, blocked)
+                        return blocked
+                    }
+                }
+            }
+        }
+
+        // 5. Tiny fallback list for tokenless rules
+        for (rule in idx.fallbackBlockRules) {
             if (matchesRule(rule, requestUrl, reqHost, cleanPageHost, isThirdParty, resourceType)) {
                 val blocked = AdBlockDecision(
                     blocked = true,
@@ -377,6 +659,60 @@ class AbpFilterEngine {
         if (selectors.isEmpty()) return ""
         return selectors.take(600).joinToString(",") +
             "{display:none!important;visibility:hidden!important;height:0!important;min-height:0!important;margin:0!important;padding:0!important;}"
+    }
+
+    fun getProceduralCosmeticJsForHost(
+        pageHost: String?,
+        tabId: String? = null,
+        isIncognito: Boolean = false
+    ): String {
+        val cleanHost = normalizeHost(pageHost) ?: return ""
+        if (isDomainPaused(cleanHost, tabId, isIncognito)) return ""
+        if (matchesHostSet(cleanHost, AUTH_AND_PAYMENT_ALLOWLIST)) return ""
+
+        val idx = compiledIndex
+        val rules = collectHostProcedural(cleanHost, idx.proceduralCosmeticsByDomain)
+            .filter { rule -> rule.excludeDomains.isEmpty() || !matchesHostSet(cleanHost, rule.excludeDomains) }
+            .take(25)
+        if (rules.isEmpty()) return ""
+
+        val specsJson = rules.joinToString(",") { r ->
+            val sel = jsQuote(r.selector)
+            val arg = jsQuote(r.arg)
+            val act = jsQuote(r.action.name)
+            "[$sel,$act,$arg]"
+        }
+        return """
+            (function(){
+                var specs=[$specsJson];
+                if(!specs.length)return;
+                function applyProc(){
+                    for(var i=0;i<specs.length;i++){
+                        var sel=specs[i][0],act=specs[i][1],arg=specs[i][2];
+                        try{
+                            var els=document.querySelectorAll(sel);
+                            for(var j=0;j<els.length&&j<60;j++){
+                                var el=els[j];
+                                if(act==='HAS_TEXT'){
+                                    if((el.textContent||'').indexOf(arg)!==-1){el.style.setProperty('display','none','important');}
+                                }else if(act==='UPWARD'){
+                                    var steps=parseInt(arg,10)||1;
+                                    var target=el;
+                                    while(steps>0&&target&&target.parentElement&&target.parentElement!==document.body){target=target.parentElement;steps--;}
+                                    if(target&&target!==document.body){target.style.setProperty('display','none','important');}
+                                }else if(act==='REMOVE'){
+                                    if(el.parentNode)el.parentNode.removeChild(el);
+                                }else if(act==='STYLE'){
+                                    el.style.cssText+=';'+arg;
+                                }
+                            }
+                        }catch(e){}
+                    }
+                }
+                if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',applyProc,{once:true});}else{applyProc();}
+                setTimeout(applyProc,1200);
+            })();
+        """.trimIndent()
     }
 
     fun getScriptletJsForHost(
@@ -469,6 +805,7 @@ class AbpFilterEngine {
         host: String,
         map: Map<String, List<CompiledAbpRule>>
     ): List<CompiledAbpRule> {
+        if (map.isEmpty()) return emptyList()
         val direct = map[host]
         var result: MutableList<CompiledAbpRule>? = direct?.toMutableList()
         var dotIdx = host.indexOf('.')
@@ -494,8 +831,8 @@ class AbpFilterEngine {
         while (dotIdx != -1) {
             val parent = host.substring(dotIdx + 1)
             map[parent]?.let { list ->
-                if (result == null) result = mutableListOf()
-                result!!.addAll(list)
+                val out = result ?: mutableListOf<String>().also { result = it }
+                out.addAll(list)
             }
             dotIdx = host.indexOf('.', dotIdx + 1)
         }
@@ -512,8 +849,26 @@ class AbpFilterEngine {
         while (dotIdx != -1) {
             val parent = host.substring(dotIdx + 1)
             map[parent]?.let { list ->
-                if (result == null) result = mutableListOf()
-                result!!.addAll(list)
+                val out = result ?: mutableListOf<CosmeticRule>().also { result = it }
+                out.addAll(list)
+            }
+            dotIdx = host.indexOf('.', dotIdx + 1)
+        }
+        return result ?: emptyList()
+    }
+
+    private fun collectHostProcedural(
+        host: String,
+        map: Map<String, List<ProceduralCosmeticRule>>
+    ): List<ProceduralCosmeticRule> {
+        if (map.isEmpty()) return emptyList()
+        var result: MutableList<ProceduralCosmeticRule>? = map[host]?.toMutableList()
+        var dotIdx = host.indexOf('.')
+        while (dotIdx != -1) {
+            val parent = host.substring(dotIdx + 1)
+            map[parent]?.let { list ->
+                val out = result ?: mutableListOf<ProceduralCosmeticRule>().also { result = it }
+                out.addAll(list)
             }
             dotIdx = host.indexOf('.', dotIdx + 1)
         }
@@ -530,8 +885,8 @@ class AbpFilterEngine {
         while (dotIdx != -1) {
             val parent = host.substring(dotIdx + 1)
             map[parent]?.let { list ->
-                if (result == null) result = mutableListOf()
-                result!!.addAll(list)
+                val out = result ?: mutableListOf<ScriptletRule>().also { result = it }
+                out.addAll(list)
             }
             dotIdx = host.indexOf('.', dotIdx + 1)
         }
@@ -561,43 +916,57 @@ class AbpFilterEngine {
             if (reqHost != rule.anchoredHost && !reqHost.endsWith(".${rule.anchoredHost}")) {
                 return false
             }
-            if (rule.regex == null && rule.literalNeedle == null) {
+            if (rule.patternMatcher == null) {
                 return true
             }
         }
 
-        if (rule.literalNeedle != null && !url.contains(rule.literalNeedle, ignoreCase = true)) {
-            return false
-        }
-
-        return rule.regex?.containsMatchIn(url) ?: true
+        return rule.patternMatcher?.matches(url) ?: true
     }
 
     private fun compileRules(rawRules: List<String>): RuleIndex {
-        val blockByHost = mutableMapOf<String, MutableList<CompiledAbpRule>>()
-        val allowByHost = mutableMapOf<String, MutableList<CompiledAbpRule>>()
-        val generalBlock = mutableListOf<CompiledAbpRule>()
-        val generalAllow = mutableListOf<CompiledAbpRule>()
-        val cspRules = mutableListOf<CompiledAbpRule>()
+        val pureBlockHosts = HashSet<String>(8192)
+        val pureBlock3pHosts = HashSet<String>(2048)
+        val pureAllowHosts = HashSet<String>(512)
+
+        val blockByHost = HashMap<String, MutableList<CompiledAbpRule>>(2048)
+        val allowByHost = HashMap<String, MutableList<CompiledAbpRule>>(256)
+        val rawGeneralBlock = ArrayList<CompiledAbpRule>(2048)
+        val rawGeneralAllow = ArrayList<CompiledAbpRule>(256)
+        val cspRules = ArrayList<CompiledAbpRule>(64)
         val removeParams = DEFAULT_REMOVE_PARAMS.toMutableSet()
 
         val genericCosmetics = LinkedHashSet<String>()
-        val cosmeticHideByDomain = mutableMapOf<String, MutableList<CosmeticRule>>()
-        val cosmeticExceptByDomain = mutableMapOf<String, MutableList<String>>()
+        val cosmeticHideByDomain = HashMap<String, MutableList<CosmeticRule>>(1024)
+        val cosmeticExceptByDomain = HashMap<String, MutableList<String>>(128)
+        val proceduralCosmeticsByDomain = HashMap<String, MutableList<ProceduralCosmeticRule>>(256)
 
-        val genericScriptlets = mutableListOf<ScriptletRule>()
-        val scriptletsByDomain = mutableMapOf<String, MutableList<ScriptletRule>>()
-        val scriptletExceptByDomain = mutableMapOf<String, MutableList<String>>()
+        val genericScriptlets = ArrayList<ScriptletRule>(32)
+        val scriptletsByDomain = HashMap<String, MutableList<ScriptletRule>>(256)
+        val scriptletExceptByDomain = HashMap<String, MutableList<String>>(64)
 
         var networkCount = 0
         var cosmeticCount = 0
         var scriptletCount = 0
 
-        rawRules.forEach { line ->
+        for (line in rawRules) {
             val trimmed = line.trim()
-            if (trimmed.isEmpty() || trimmed.startsWith("!") || trimmed.startsWith("[")) return@forEach
+            if (trimmed.isEmpty() || trimmed.startsWith("!") || trimmed.startsWith("[")) continue
 
-            // Check cosmetic (#@# or ##) and scriptlet (##+js / #@#+js) rules first
+            // Check 1DM-style hosts-file rules: "0.0.0.0 domain.com" or "127.0.0.1 domain.com" or "::1 domain.com"
+            if (trimmed.startsWith("0.0.0.0 ") || trimmed.startsWith("127.0.0.1 ") ||
+                trimmed.startsWith("0.0.0.0\t") || trimmed.startsWith("127.0.0.1\t") ||
+                trimmed.startsWith("::1 ") || trimmed.startsWith("::1\t")
+            ) {
+                val hostToken = parseHostsLineDomain(trimmed)
+                if (hostToken != null && !matchesHostSet(hostToken, AUTH_AND_PAYMENT_ALLOWLIST)) {
+                    pureBlockHosts.add(hostToken)
+                    networkCount++
+                }
+                continue
+            }
+
+            // Check cosmetic (#@# or ##) and scriptlet rules
             val exceptIdx = trimmed.indexOf("#@#")
             if (exceptIdx >= 0) {
                 val domainsPart = trimmed.substring(0, exceptIdx)
@@ -614,20 +983,19 @@ class AbpFilterEngine {
                     }
                     cosmeticCount++
                 }
-                return@forEach
+                continue
             }
 
             val hideIdx = trimmed.indexOf("##")
             if (hideIdx >= 0) {
-                // Skip extended AdGuard/uBO procedural operators like #?# or ##^
-                if (hideIdx > 0 && trimmed[hideIdx - 1] == '#') return@forEach
+                if (hideIdx > 0 && trimmed[hideIdx - 1] == '#') continue
                 val domainsPart = trimmed.substring(0, hideIdx)
                 val body = trimmed.substring(hideIdx + 2).trim()
-                if (body.isEmpty()) return@forEach
+                if (body.isEmpty()) continue
                 val (includes, excludes) = parseDomainSpec(domainsPart)
 
                 if (body.startsWith("+js(") && body.endsWith(")")) {
-                    val parsed = ScriptletLibrary.parseDirective(body) ?: return@forEach
+                    val parsed = ScriptletLibrary.parseDirective(body) ?: continue
                     val sRule = ScriptletRule(parsed, includes, excludes)
                     if (includes.isEmpty()) {
                         genericScriptlets.add(sRule)
@@ -637,7 +1005,19 @@ class AbpFilterEngine {
                         }
                     }
                     scriptletCount++
-                    return@forEach
+                    continue
+                }
+
+                // Procedural cosmetic rules (Brave/uBO style) when domain-scoped
+                if (includes.isNotEmpty()) {
+                    val procRule = parseProceduralCosmetic(body, includes, excludes)
+                    if (procRule != null) {
+                        includes.forEach { d ->
+                            proceduralCosmeticsByDomain.getOrPut(d) { mutableListOf() }.add(procRule)
+                        }
+                        cosmeticCount++
+                        continue
+                    }
                 }
 
                 if (isSafeCssSelector(body)) {
@@ -653,13 +1033,19 @@ class AbpFilterEngine {
                     }
                     cosmeticCount++
                 }
-                return@forEach
+                continue
             }
 
-            val compiled = parseRuleLine(trimmed, removeParams) ?: return@forEach
+            // Fast check for pure domain rules (||domain.tld^ or ||domain.tld^$third-party or @@||domain.tld^)
+            if (tryParsePureHostRule(trimmed, pureBlockHosts, pureBlock3pHosts, pureAllowHosts)) {
+                networkCount++
+                continue
+            }
+
+            val compiled = parseRuleLine(trimmed, removeParams) ?: continue
             if (compiled.cspPolicy != null) {
                 cspRules.add(compiled)
-                return@forEach
+                continue
             }
             networkCount++
             val host = compiled.anchoredHost
@@ -667,27 +1053,36 @@ class AbpFilterEngine {
                 if (host != null) {
                     allowByHost.getOrPut(host) { mutableListOf() }.add(compiled)
                 } else {
-                    generalAllow.add(compiled)
+                    rawGeneralAllow.add(compiled)
                 }
             } else {
                 if (host != null) {
                     blockByHost.getOrPut(host) { mutableListOf() }.add(compiled)
                 } else {
-                    generalBlock.add(compiled)
+                    rawGeneralBlock.add(compiled)
                 }
             }
         }
 
+        val (blockBuckets, fallbackBlock) = buildTokenIndex(rawGeneralBlock)
+        val (allowBuckets, fallbackAllow) = buildTokenIndex(rawGeneralAllow)
+
         return RuleIndex(
+            pureBlockHosts = pureBlockHosts,
+            pureBlock3pHosts = pureBlock3pHosts,
+            pureAllowHosts = pureAllowHosts,
             blockByHost = blockByHost,
             allowByHost = allowByHost,
-            generalBlockRules = generalBlock,
-            generalAllowRules = generalAllow,
+            blockTokenBuckets = blockBuckets,
+            allowTokenBuckets = allowBuckets,
+            fallbackBlockRules = fallbackBlock,
+            fallbackAllowRules = fallbackAllow,
             cspRules = cspRules,
             removeParamNames = removeParams,
             genericCosmeticSelectors = genericCosmetics.toList(),
             cosmeticHideByDomain = cosmeticHideByDomain,
             cosmeticExceptByDomain = cosmeticExceptByDomain,
+            proceduralCosmeticsByDomain = proceduralCosmeticsByDomain,
             genericScriptlets = genericScriptlets,
             scriptletsByDomain = scriptletsByDomain,
             scriptletExceptByDomain = scriptletExceptByDomain,
@@ -698,6 +1093,137 @@ class AbpFilterEngine {
                 cspRules = cspRules.size
             )
         )
+    }
+
+    /**
+     * Brave `adblock-rust` token histogram index:
+     * Counts token frequencies across general rules and assigns each rule ONLY to its rarest token bucket.
+     * Turns 20,000-rule linear scan into O(1) bucket lookups of 1-15 rules per token.
+     */
+    private fun buildTokenIndex(rules: List<CompiledAbpRule>): Pair<Map<String, List<CompiledAbpRule>>, List<CompiledAbpRule>> {
+        if (rules.isEmpty()) return emptyMap<String, List<CompiledAbpRule>>() to emptyList()
+        val freq = HashMap<String, Int>(rules.size * 2)
+        for (rule in rules) {
+            for (tok in rule.indexTokens) {
+                freq[tok] = (freq[tok] ?: 0) + 1
+            }
+        }
+        val buckets = HashMap<String, MutableList<CompiledAbpRule>>(freq.size)
+        val fallback = ArrayList<CompiledAbpRule>()
+        for (rule in rules) {
+            val tokens = rule.indexTokens
+            if (tokens.isEmpty()) {
+                fallback.add(rule)
+                continue
+            }
+            var bestTok = tokens[0]
+            var bestCount = freq[bestTok] ?: Int.MAX_VALUE
+            for (i in 1 until tokens.size) {
+                val t = tokens[i]
+                val c = freq[t] ?: Int.MAX_VALUE
+                if (c < bestCount || (c == bestCount && t.length > bestTok.length)) {
+                    bestTok = t
+                    bestCount = c
+                }
+            }
+            buckets.getOrPut(bestTok) { mutableListOf() }.add(rule)
+        }
+        return buckets to fallback
+    }
+
+    private fun parseHostsLineDomain(line: String): String? {
+        val commentStripped = line.substringBefore('#').trim()
+        var spaceIdx = commentStripped.indexOf(' ')
+        if (spaceIdx < 0) spaceIdx = commentStripped.indexOf('\t')
+        if (spaceIdx < 0) return null
+        val domainPart = commentStripped.substring(spaceIdx + 1).trim()
+        if (domainPart.isEmpty() || domainPart == "localhost" || domainPart == "localhost.localdomain" ||
+            domainPart == "broadcasthost" || domainPart == "local"
+        ) {
+            return null
+        }
+        val firstHost = domainPart.substringBefore(' ').substringBefore('\t')
+        val clean = normalizeHost(firstHost) ?: return null
+        return if (clean.contains('.')) clean else null
+    }
+
+    private fun tryParsePureHostRule(
+        rawLine: String,
+        pureBlockHosts: MutableSet<String>,
+        pureBlock3pHosts: MutableSet<String>,
+        pureAllowHosts: MutableSet<String>
+    ): Boolean {
+        var isException = false
+        var body = rawLine
+        if (body.startsWith("@@")) {
+            isException = true
+            body = body.removePrefix("@@")
+        }
+        if (!body.startsWith("||")) return false
+        val after = body.removePrefix("||")
+        val dollarIdx = after.indexOf('$')
+        val pat = if (dollarIdx >= 0) after.substring(0, dollarIdx) else after
+        val opt = if (dollarIdx >= 0) after.substring(dollarIdx + 1).trim().lowercase(Locale.ROOT) else ""
+
+        if (opt.isNotEmpty() && opt != "third-party" && opt != "3p" && opt != "all") {
+            return false
+        }
+        if (isException && opt.isNotEmpty()) return false
+
+        val cleanPat = pat.removeSuffix("^")
+        if (cleanPat.isEmpty() || '/' in cleanPat || '*' in cleanPat || '^' in cleanPat || '|' in cleanPat) {
+            return false
+        }
+        val host = normalizeHost(cleanPat) ?: return false
+        if (!host.contains('.')) return false
+
+        if (isException) {
+            pureAllowHosts.add(host)
+        } else if (opt == "third-party" || opt == "3p") {
+            pureBlock3pHosts.add(host)
+        } else {
+            pureBlockHosts.add(host)
+        }
+        return true
+    }
+
+    private fun parseProceduralCosmetic(
+        body: String,
+        includes: Set<String>,
+        excludes: Set<String>
+    ): ProceduralCosmeticRule? {
+        val hasTextIdx = body.indexOf(":has-text(")
+        if (hasTextIdx > 0 && body.endsWith(")")) {
+            val sel = body.substring(0, hasTextIdx).trim()
+            val arg = body.substring(hasTextIdx + 10, body.length - 1).trim().trim('"', '\'')
+            if (sel.isNotEmpty() && arg.length >= 2 && isSafeCssSelector(sel)) {
+                return ProceduralCosmeticRule(sel, ProceduralActionType.HAS_TEXT, arg, includes, excludes)
+            }
+        }
+        val upwardIdx = body.indexOf(":upward(")
+        if (upwardIdx > 0 && body.endsWith(")")) {
+            val sel = body.substring(0, upwardIdx).trim()
+            val arg = body.substring(upwardIdx + 8, body.length - 1).trim()
+            val steps = arg.toIntOrNull()
+            if (sel.isNotEmpty() && steps != null && steps in 1..6 && isSafeCssSelector(sel)) {
+                return ProceduralCosmeticRule(sel, ProceduralActionType.UPWARD, steps.toString(), includes, excludes)
+            }
+        }
+        val styleIdx = body.indexOf(":style(")
+        if (styleIdx > 0 && body.endsWith(")")) {
+            val sel = body.substring(0, styleIdx).trim()
+            val arg = body.substring(styleIdx + 7, body.length - 1).trim()
+            if (sel.isNotEmpty() && arg.isNotEmpty() && isSafeCssSelector(sel)) {
+                return ProceduralCosmeticRule(sel, ProceduralActionType.STYLE, arg, includes, excludes)
+            }
+        }
+        if (body.endsWith(":remove()")) {
+            val sel = body.removeSuffix(":remove()").trim()
+            if (sel.isNotEmpty() && isSafeCssSelector(sel)) {
+                return ProceduralCosmeticRule(sel, ProceduralActionType.REMOVE, "", includes, excludes)
+            }
+        }
+        return null
     }
 
     private fun parseDomainSpec(raw: String): Pair<Set<String>, Set<String>> {
@@ -719,7 +1245,6 @@ class AbpFilterEngine {
         if (selector.isBlank() || selector.length > 180) return false
         if (selector.startsWith("^") || selector.startsWith("+js(")) return false
         val lower = selector.lowercase(Locale.ROOT)
-        // Skip procedural uBO/ABP/AdGuard pseudo-selectors unsupported in native <style>
         if (":has-text(" in lower ||
             ":-abp-" in lower ||
             ":xpath(" in lower ||
@@ -805,12 +1330,15 @@ class AbpFilterEngine {
         if (hasRemoveParamOnly) return null
 
         var anchoredHost: String? = null
-        var regex: Regex? = null
-        var literalNeedle: String? = null
+        var matcher: AbpPatternMatcher? = null
 
-        if (patternPart.startsWith("||")) {
+        if (patternPart.startsWith("/") && patternPart.endsWith("/") && patternPart.length > 2) {
+            val compiledRegex = runCatching {
+                Regex(patternPart.substring(1, patternPart.length - 1), RegexOption.IGNORE_CASE)
+            }.getOrNull() ?: return null
+            matcher = AbpPatternMatcher(regex = compiledRegex)
+        } else if (patternPart.startsWith("||")) {
             val afterAnchor = patternPart.removePrefix("||")
-            // Pure domain rule like ||doubleclick.net^ or ||example.com/path
             val slashPos = afterAnchor.indexOf('/')
             val caretPos = afterAnchor.indexOf('^')
             val starPos = afterAnchor.indexOf('*')
@@ -823,21 +1351,21 @@ class AbpFilterEngine {
                 if (!isPureDomainEnd) {
                     val tailPattern = remainder.trimStart('^')
                     if (tailPattern.isNotEmpty()) {
-                        if (!tailPattern.contains('*') && !tailPattern.contains('^')) {
-                            literalNeedle = tailPattern
+                        matcher = if (!tailPattern.contains('*') && !tailPattern.contains('^') && !tailPattern.endsWith('|')) {
+                            AbpPatternMatcher(literalNeedle = tailPattern)
                         } else {
-                            regex = compileAbpPattern(patternPart)
+                            AbpPatternMatcher(abpGlob = patternPart)
                         }
                     }
                 }
             } else {
-                regex = compileAbpPattern(patternPart)
+                matcher = AbpPatternMatcher(abpGlob = patternPart)
             }
         } else if (patternPart.isNotEmpty() && patternPart != "*") {
-            if (!patternPart.startsWith("|") && !patternPart.contains('*') && !patternPart.contains('^')) {
-                literalNeedle = patternPart
+            matcher = if (!patternPart.startsWith("|") && !patternPart.endsWith("|") && !patternPart.contains('*') && !patternPart.contains('^')) {
+                AbpPatternMatcher(literalNeedle = patternPart)
             } else {
-                regex = compileAbpPattern(patternPart)
+                AbpPatternMatcher(abpGlob = patternPart)
             }
         }
 
@@ -849,46 +1377,85 @@ class AbpFilterEngine {
             else -> BlockCategory.AD
         }
 
+        val tokens = if (anchoredHost == null && cspPolicy == null) {
+            extractRuleTokens(patternPart)
+        } else {
+            emptyList()
+        }
+
         return CompiledAbpRule(
             rawRule = rawLine,
             isException = isException,
             anchoredHost = anchoredHost,
-            regex = regex,
-            literalNeedle = literalNeedle,
+            patternMatcher = matcher,
             thirdPartyOnly = thirdParty,
             resourceTypes = types,
             includeDomains = includeDomains,
             excludeDomains = excludeDomains,
             category = category,
-            cspPolicy = cspPolicy
+            cspPolicy = cspPolicy,
+            indexTokens = tokens
         )
     }
 
-    private fun compileAbpPattern(pattern: String): Regex {
-        val sb = StringBuilder()
-        var p = pattern
-        if (p.startsWith("||")) {
-            sb.append("""^https?://(?:[^/]+\.)?""")
-            p = p.removePrefix("||")
-        } else if (p.startsWith("|")) {
-            sb.append("^")
-            p = p.removePrefix("|")
-        }
-        val endsAnchor = p.endsWith("|")
-        if (endsAnchor) p = p.dropLast(1)
-
-        for (ch in p) {
-            when (ch) {
-                '*' -> sb.append(".*")
-                '^' -> sb.append("""(?:[^\w\-.%]|$)""")
-                '.', '?', '+', '(', ')', '[', ']', '{', '}', '\\', '$', '|' -> {
-                    sb.append('\\').append(ch)
+    private fun extractRuleTokens(pattern: String): List<String> {
+        if (pattern.isBlank() || pattern.startsWith("/") && pattern.endsWith("/")) return emptyList()
+        val tokens = ArrayList<String>(4)
+        var start = -1
+        for (i in 0..pattern.length) {
+            val ch = if (i < pattern.length) pattern[i] else '\u0000'
+            val isAlnum = ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9'
+            if (isAlnum) {
+                if (start < 0) start = i
+            } else if (start >= 0) {
+                val len = i - start
+                if (len >= 3) {
+                    // Only safe if not immediately bounded by '*' wildcard on that side unless len >= 4
+                    val leftWild = start > 0 && pattern[start - 1] == '*'
+                    val rightWild = i < pattern.length && pattern[i] == '*'
+                    if (!leftWild && !rightWild) {
+                        val tok = pattern.substring(start, i).lowercase(Locale.ROOT)
+                        if (tok !in NOISE_TOKENS) {
+                            tokens.add(tok)
+                        }
+                    }
                 }
-                else -> sb.append(ch)
+                start = -1
             }
         }
-        if (endsAnchor) sb.append("$")
-        return Regex(sb.toString(), RegexOption.IGNORE_CASE)
+        return tokens
+    }
+
+    private fun extractUrlTokens(url: String): List<String> {
+        val tokens = ArrayList<String>(16)
+        val seen = HashSet<String>(24)
+        var start = -1
+        for (i in 0..url.length) {
+            val ch = if (i < url.length) url[i] else '\u0000'
+            val isAlnum = ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9'
+            if (isAlnum) {
+                if (start < 0) start = i
+            } else if (start >= 0) {
+                val len = i - start
+                if (len >= 3) {
+                    val tok = url.substring(start, i).lowercase(Locale.ROOT)
+                    if (tok !in NOISE_TOKENS && seen.add(tok)) {
+                        tokens.add(tok)
+                    }
+                }
+                start = -1
+            }
+        }
+        return tokens
+    }
+
+    private fun categorizeHost(host: String): BlockCategory {
+        return when {
+            "analytics" in host || "metrics" in host || "telemetry" in host || "scorecard" in host ||
+                "quantserve" in host || "hotjar" in host || "clarity" in host || "yandex" in host -> BlockCategory.TRACKER
+            "pop" in host || "click" in host || "redirect" in host -> BlockCategory.POPUP_REDIRECT
+            else -> BlockCategory.AD
+        }
     }
 
     private fun isYouTubeAdVideoPlayback(url: String): Boolean {
@@ -908,20 +1475,46 @@ class AbpFilterEngine {
     }
 
     private fun matchesHostSet(host: String, set: Set<String>): Boolean {
-        if (host in set) return true
+        return findMatchingHostInSet(host, set) != null
+    }
+
+    private fun findMatchingHostInSet(host: String, set: Set<String>): String? {
+        if (set.isEmpty()) return null
+        if (host in set) return host
         var dotIdx = host.indexOf('.')
         while (dotIdx != -1) {
             val parent = host.substring(dotIdx + 1)
-            if (parent in set) return true
+            if (parent in set) return parent
             dotIdx = host.indexOf('.', dotIdx + 1)
         }
-        return false
+        return null
+    }
+
+    private fun jsQuote(value: String): String = buildString(value.length + 4) {
+        append('"')
+        for (ch in value) {
+            when (ch) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                '\r' -> Unit
+                '\t' -> append("\\t")
+                '<' -> append("\\u003C")
+                '>' -> append("\\u003E")
+                else -> append(ch)
+            }
+        }
+        append('"')
     }
 
     companion object {
         private const val MAX_LOGS_PER_TAB = 120
-        private const val MAX_DECISION_CACHE_SIZE = 2048
+        private const val MAX_DECISION_CACHE_SIZE = 4096
         private const val MAX_GENERIC_COSMETICS = 500
+
+        private val NOISE_TOKENS = hashSetOf(
+            "http", "https", "www", "com", "net", "org", "html", "htm", "php", "asp", "aspx", "jsp"
+        )
 
         fun normalizeHost(host: String?): String? {
             val clean = host?.trim()?.lowercase(Locale.ROOT)?.trimEnd('.')
@@ -975,9 +1568,9 @@ class AbpFilterEngine {
         )
 
         private val DEFAULT_REMOVE_PARAMS = setOf(
-            "fbclid", "gclid", "dclid", "msclkid", "yclid",
+            "fbclid", "gclid", "dclid", "msclkid", "yclid", "gbraid", "wbraid",
             "mc_eid", "mc_cid", "_hsenc", "_hsmi", "igshid",
-            "s_kwcid", "wickedid", "oly_anon_id", "oly_enc_id"
+            "s_kwcid", "wickedid", "oly_anon_id", "oly_enc_id", "vero_id", "_ga"
         )
 
         private val DEFAULT_ABP_RULES = listOf(
@@ -1080,7 +1673,7 @@ class AbpFilterEngine {
             "||bongacams.com^\$third-party,subdocument,popup",
             "||livejasmin.com^\$third-party,subdocument,popup",
             "||camsoda.com^\$third-party,subdocument,popup",
-            "! --- Trackers, SSPs, native ads & generic 3P ad scripts ---",
+            "! --- Trackers, CNAME-cloaked endpoints, SSPs & generic 3P ad scripts ---",
             "||googletagmanager.com^",
             "||google-analytics.com^",
             "||taboola.com^",
@@ -1100,6 +1693,10 @@ class AbpFilterEngine {
             "||hotjar.com^",
             "||clarity.ms^",
             "||mc.yandex.ru^",
+            "||2o7.net^",
+            "||omtrdc.net^",
+            "||eulerian.net^",
+            "||pardot.com^",
             "||onesignal.com^\$third-party",
             "||izooto.com^\$third-party",
             "||pushwoosh.com^\$third-party",
@@ -1121,7 +1718,7 @@ class AbpFilterEngine {
             "*subid=*\$third-party,popup",
             "|https://*/vast.xml\$third-party,xmlhttprequest",
             "|https://*/vmap.xml\$third-party,xmlhttprequest",
-            "*\$removeparam=fbclid|gclid|dclid|msclkid|yclid|mc_eid|mc_cid|_hsenc|_hsmi|igshid",
+            "*\$removeparam=fbclid|gclid|dclid|msclkid|yclid|gbraid|wbraid|mc_eid|mc_cid|_hsenc|_hsmi|igshid",
             "! --- Built-in anti-adblock & YouTube scriptlets ---",
             "##+js(set-constant, canRunAds, true)",
             "##+js(set-constant, isAdBlockActive, false)",
