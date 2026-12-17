@@ -63,6 +63,22 @@ enum class FilterListId(
         downloadUrl = "https://easylist-downloads.adblockplus.org/easylistspanish.txt",
         licenseName = "GPL-3.0 / CC BY-SA 3.0",
         defaultEnabled = false
+    ),
+    ANTI_CIRCUMVENTION(
+        id = "anti_circumvention",
+        title = "ABP Anti-Circumvention",
+        description = "Bloquea anuncios de circunvención que evaden a los bloqueadores (eyeo/ABP).",
+        downloadUrl = "https://gitlab.com/eyeo/anti-cv/abp-filters-anti-cv/-/raw/master/english.txt",
+        licenseName = "GPL-3.0",
+        defaultEnabled = true
+    ),
+    UBLOCK_BADWARE(
+        id = "ublock_badware",
+        title = "uBlock Badware Risks",
+        description = "Avisa y bloquea sitios que instalan adware/crapware/malware o roban credenciales.",
+        downloadUrl = "https://ublockorigin.github.io/uAssets/filters/badware.txt",
+        licenseName = "GPL-3.0",
+        defaultEnabled = true
     );
 
     companion object {

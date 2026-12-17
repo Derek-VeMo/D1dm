@@ -54,6 +54,39 @@ enum class ThemeMode(val id: String, val displayName: String) {
     }
 }
 
+/**
+ * Intensity of third-party blocking, inspired by uBlock Origin's blocking modes.
+ * [EASY] only applies the downloaded filter lists (current behavior). [MEDIUM] also
+ * blocks third-party scripts and iframes everywhere. [HARD] blocks all third-party
+ * content except explicitly allowlisted hosts.
+ */
+enum class BlockingStrengthMode(
+    val id: String,
+    val displayName: String,
+    val description: String
+) {
+    EASY(
+        id = "easy",
+        displayName = "Fácil",
+        description = "Bloquea anuncios y rastreadores conocidos mediante las listas de filtros."
+    ),
+    MEDIUM(
+        id = "medium",
+        displayName = "Medio",
+        description = "Además bloquea scripts y marcos (iframes) de terceros en todas las webs."
+    ),
+    HARD(
+        id = "hard",
+        displayName = "Difícil",
+        description = "Bloquea todo el contenido de terceros salvo lo permitido. Máxima privacidad; puede romper algunas webs."
+    );
+
+    companion object {
+        fun fromId(id: String?): BlockingStrengthMode =
+            entries.firstOrNull { it.id == id } ?: EASY
+    }
+}
+
 data class AppSettings(
     val searchEngine: SearchEngineOption = SearchEngineOption.DUCKDUCKGO,
     val maxConnections: Int = 8,
@@ -62,6 +95,7 @@ data class AppSettings(
     val wifiOnlyDefault: Boolean = false,
     val adBlockEnabled: Boolean = true,
     val blockPopups: Boolean = true,
+    val blockingStrength: BlockingStrengthMode = BlockingStrengthMode.EASY,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val githubToken: String = "",
     val customAdBlockRules: String = ""

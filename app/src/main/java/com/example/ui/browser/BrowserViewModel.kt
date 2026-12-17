@@ -1,6 +1,5 @@
 package com.example.ui.browser
 
-import android.util.Patterns
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -33,6 +32,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
@@ -165,6 +165,9 @@ class BrowserViewModel(
     var blockPopupsFlag: Boolean = true
         private set
 
+    @Volatile
+    private var searchTemplate: String = AppSettings().searchEngine.searchTemplate
+
     private var lastPersistedSignature: List<Triple<String, String, String>> = emptyList()
 
     val bookmarks: StateFlow<List<BookmarkItem>> = browserRepository.bookmarks
@@ -260,9 +263,12 @@ class BrowserViewModel(
 
     init {
         viewModelScope.launch {
-            val settings = settingsRepository.settings.first()
-            adBlockEnabledFlag = settings.adBlockEnabled
-            blockPopupsFlag = settings.blockPopups
+            settingsRepository.settings.collect { settings ->
+                adBlockEnabledFlag = settings.adBlockEnabled
+                blockPopupsFlag = settings.blockPopups
+                searchTemplate = settings.searchEngine.searchTemplate
+                adBlocker.abpEngine.blockingStrength = settings.blockingStrength
+            }
         }
         viewModelScope.launch {
             val saved = browserRepository.loadSavedTabs()
@@ -420,11 +426,13 @@ class BrowserViewModel(
     }
 
     fun submitAddressOrSearch(rawInput: String = _addressInput.value) {
-        val active = uiState.value.activeTab ?: return
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) return
+        val active = _tabs.value.firstOrNull { it.id == _activeTabId.value }
+            ?: _tabs.value.firstOrNull()
+            ?: return
 
-        val resolvedUrl = resolveUserInputToUrl(trimmed, uiState.value.settings.searchEngine.searchTemplate)
+        val resolvedUrl = resolveUserInputToUrl(trimmed, searchTemplate)
         navigateTabTo(active.id, resolvedUrl)
     }
 
@@ -1068,27 +1076,156 @@ class BrowserViewModel(
         }
 
         fun resolveUserInputToUrl(input: String, searchTemplate: String): String {
-            var trimmed = input.trim()
-            if (trimmed.equals("youtube.com", true) || trimmed.equals("www.youtube.com", true) || trimmed.equals("youtu.be", true)) {
-                trimmed = "https://m.youtube.com"
-            } else if (trimmed.startsWith("http://youtube.com", true) || trimmed.startsWith("https://youtube.com", true) ||
-                trimmed.startsWith("http://www.youtube.com", true) || trimmed.startsWith("https://www.youtube.com", true)) {
-                trimmed = trimmed.replace("youtube.com", "m.youtube.com", true)
+            val trimmed = input.trim()
+            if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
+                return rewriteMobileYouTubeUrl(trimmed)
             }
-            if (trimmed.startsWith("http://", true) ||
-                trimmed.startsWith("https://", true) ||
-                trimmed.startsWith("about:", true)
-            ) {
+            if (trimmed.startsWith("about:", true)) {
                 return trimmed
             }
-            if (!trimmed.contains(' ') && Patterns.WEB_URL.matcher(trimmed).matches()) {
-                if (trimmed.equals("youtube.com", true) || trimmed.equals("www.youtube.com", true)) {
-                    return "https://m.youtube.com"
+            if (trimmed.isNotEmpty() && trimmed.none { it.isWhitespace() }) {
+                val authorityEnd = trimmed.indexOfFirst { it == '/' || it == '?' || it == '#' }
+                    .let { if (it < 0) trimmed.length else it }
+                if (authorityEnd > 0) {
+                    val parsed = parseAuthority(trimmed.substring(0, authorityEnd))
+                    if (parsed != null) {
+                        val rest = trimmed.substring(authorityEnd)
+                        if (parsed.kind == HostKind.LOCAL_OR_IP) {
+                            return "http://$trimmed"
+                        }
+                        if (parsed.host.equals("youtube.com", true) ||
+                            parsed.host.equals("www.youtube.com", true)
+                        ) {
+                            return "https://m.youtube.com${parsed.portSuffix}$rest"
+                        }
+                        if (parsed.host.equals("youtu.be", true) &&
+                            rest.isEmpty() &&
+                            parsed.portSuffix.isEmpty()
+                        ) {
+                            return "https://m.youtube.com"
+                        }
+                        return "https://$trimmed"
+                    }
                 }
-                return "https://$trimmed"
             }
-            val encoded = URLEncoder.encode(trimmed, "UTF-8")
+            val encoded = URLEncoder.encode(trimmed, "UTF-8").replace("+", "%20")
             return searchTemplate.replace("%s", encoded)
+        }
+
+        private enum class HostKind { LOCAL_OR_IP, DOMAIN }
+
+        private data class ParsedAuthority(
+            val host: String,
+            val kind: HostKind,
+            val portSuffix: String = ""
+        )
+
+        private fun rewriteMobileYouTubeUrl(url: String): String {
+            val schemeSep = url.indexOf("://")
+            if (schemeSep <= 0) return url
+            val scheme = url.substring(0, schemeSep)
+            if (!scheme.equals("http", true) && !scheme.equals("https", true)) return url
+            val authorityStart = schemeSep + 3
+            var authorityEnd = url.length
+            for (i in authorityStart until url.length) {
+                val c = url[i]
+                if (c == '/' || c == '?' || c == '#') {
+                    authorityEnd = i
+                    break
+                }
+            }
+            if (authorityEnd <= authorityStart) return url
+            val parsed = parseAuthority(url.substring(authorityStart, authorityEnd)) ?: return url
+            if (parsed.kind != HostKind.DOMAIN) return url
+            if (!parsed.host.equals("youtube.com", true) && !parsed.host.equals("www.youtube.com", true)) {
+                return url
+            }
+            return buildString(url.length + 2) {
+                append(url, 0, authorityStart)
+                append("m.youtube.com")
+                append(parsed.portSuffix)
+                append(url, authorityEnd, url.length)
+            }
+        }
+
+        private fun parseAuthority(authority: String): ParsedAuthority? {
+            if (authority.isEmpty() || '@' in authority) return null
+            if (authority.startsWith("[")) {
+                val close = authority.indexOf(']')
+                if (close <= 1) return null
+                val ipv6 = authority.substring(1, close)
+                if (!isValidIpv6Literal(ipv6)) return null
+                val tail = authority.substring(close + 1)
+                val portSuffix = if (tail.isEmpty()) {
+                    ""
+                } else {
+                    if (!tail.startsWith(":") || !isValidPort(tail.substring(1))) return null
+                    tail
+                }
+                return ParsedAuthority(ipv6, HostKind.LOCAL_OR_IP, portSuffix)
+            }
+            if (authority.count { it == ':' } > 1) return null
+            val colonIdx = authority.lastIndexOf(':')
+            val host = if (colonIdx >= 0) authority.substring(0, colonIdx) else authority
+            val portSuffix = if (colonIdx >= 0) {
+                if (!isValidPort(authority.substring(colonIdx + 1))) return null
+                authority.substring(colonIdx)
+            } else {
+                ""
+            }
+            if (host.isEmpty()) return null
+            if (host.equals("localhost", true) || host.endsWith(".localhost", true)) {
+                return ParsedAuthority(host, HostKind.LOCAL_OR_IP, portSuffix)
+            }
+            if (isIPv4Literal(host)) {
+                return ParsedAuthority(host, HostKind.LOCAL_OR_IP, portSuffix)
+            }
+            if (!isValidDomainHost(host)) return null
+            return ParsedAuthority(host, HostKind.DOMAIN, portSuffix)
+        }
+
+        private fun isValidPort(port: String): Boolean {
+            if (port.isEmpty() || port.length > 5) return false
+            if (port.any { it !in '0'..'9' }) return false
+            val value = port.toIntOrNull() ?: return false
+            return value in 1..65535
+        }
+
+        private fun isValidIpv6Literal(value: String): Boolean {
+            if (value.length < 2 || ':' !in value) return false
+            return value.all { c ->
+                c in '0'..'9' || c in 'a'..'f' || c in 'A'..'F' || c == ':' || c == '.'
+            }
+        }
+
+        private fun isIPv4Literal(host: String): Boolean {
+            val parts = host.split('.')
+            if (parts.size != 4) return false
+            for (part in parts) {
+                if (part.isEmpty() || part.length > 3) return false
+                if (part.any { it !in '0'..'9' }) return false
+                val value = part.toIntOrNull() ?: return false
+                if (value !in 0..255) return false
+            }
+            return true
+        }
+
+        private fun isValidDomainHost(host: String): Boolean {
+            if (host.length < 4 || host.length > 253) return false
+            if (host.startsWith('.') || host.endsWith('.')) return false
+            if (host.indexOf('.') <= 0) return false
+            val labels = host.split('.')
+            if (labels.size < 2) return false
+            for (label in labels) {
+                if (label.isEmpty() || label.length > 63) return false
+                if (label.first() == '-' || label.last() == '-') return false
+                for (c in label) {
+                    if (!(c.isLetterOrDigit() || c == '-')) return false
+                }
+            }
+            val tld = labels.last()
+            if (tld.length < 2 || tld.none { it.isLetter() }) return false
+            return true
         }
 
         fun factory(

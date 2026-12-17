@@ -689,16 +689,17 @@ class AdBlocker(
         ) {
             return AdBlockDecision(blocked = false)
         }
-        if (abpEngine.isDomainPaused(pageHost, tabId, isIncognito)) {
+        val cleanPageHost = AbpFilterEngine.normalizeHost(pageHost)
+        if (cleanPageHost != null && abpEngine.isDomainPaused(cleanPageHost, tabId, isIncognito)) {
             return AdBlockDecision(blocked = false)
         }
-
-        val abpDecision = abpEngine.evaluateRequest(requestUrl, pageHost, resourceType, tabId, isIncognito)
+        val host = extractHostLower(requestUrl) ?: return AdBlockDecision(blocked = false)
+        val abpDecision = abpEngine.evaluateNormalizedRequest(requestUrl, host, cleanPageHost, resourceType)
         if (abpDecision.blocked) {
             if (!tabId.isNullOrBlank()) {
                 abpEngine.recordCustomEvent(
                     tabId = tabId,
-                    pageHost = pageHost,
+                    pageHost = cleanPageHost,
                     requestUrl = requestUrl,
                     resourceType = resourceType,
                     matchedRule = abpDecision.matchedRule,
@@ -712,14 +713,16 @@ class AdBlocker(
             return abpDecision
         }
 
-        val host = extractHostLower(requestUrl) ?: return AdBlockDecision(blocked = false)
         if (isAllowlistedHost(host)) return AdBlockDecision(blocked = false)
 
-        val isExplicitAdDomain = isHostBlocked(host) || blockedHostKeywords.any { host.contains(it) }
+        val isBlockedHost = isHostBlocked(host)
+        val keywordHit = if (isBlockedHost) null else blockedHostKeywords.firstOrNull { host.contains(it) }
+        val isAdSubdomain = hasAdSubdomainLabel(host)
+        val isExplicitAdDomain = isBlockedHost || keywordHit != null
         if (resourceType == RequestResourceType.STYLESHEET && !isExplicitAdDomain) {
             return AdBlockDecision(blocked = false)
         }
-        val isExplicitAdHost = isExplicitAdDomain || hasAdSubdomainLabel(host)
+        val isExplicitAdHost = isExplicitAdDomain || isAdSubdomain
         if (!isExplicitAdHost && (resourceType == RequestResourceType.DOCUMENT ||
             resourceType == RequestResourceType.SUBDOCUMENT ||
             resourceType == RequestResourceType.SCRIPT
@@ -734,11 +737,10 @@ class AdBlocker(
             ""
         }
 
-        val cleanPageHost = pageHost?.lowercase(Locale.ROOT)?.trimEnd('.')
         val matchedRule: String? = when {
-            isHostBlocked(host) -> "||$host^"
-            hasAdSubdomainLabel(host) -> "[subdominio-ad] ||$host^"
-            blockedHostKeywords.any { host.contains(it) } -> "[host-ad] $host"
+            isBlockedHost -> "||$host^"
+            isAdSubdomain -> "[subdominio-ad] ||$host^"
+            keywordHit != null -> "[host-ad] $host"
             pathAndQuery.length >= 4 && (
                 pathAndQuery.contains("/aclk") ||
                     pathAndQuery.contains("/pagead") ||
@@ -766,7 +768,7 @@ class AdBlocker(
             if (!tabId.isNullOrBlank()) {
                 abpEngine.recordCustomEvent(
                     tabId = tabId,
-                    pageHost = pageHost,
+                    pageHost = cleanPageHost,
                     requestUrl = requestUrl,
                     resourceType = resourceType,
                     matchedRule = matchedRule,
@@ -784,9 +786,18 @@ class AdBlocker(
     }
 
     fun isSameHostOrSite(hostA: String?, hostB: String?): Boolean {
-        val a = hostA?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
-        val b = hostB?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
-        return a == b || a.endsWith(".$b") || b.endsWith(".$a")
+        val a = AbpFilterEngine.normalizeHost(hostA) ?: return false
+        val b = AbpFilterEngine.normalizeHost(hostB) ?: return false
+        return a == b || hostMatchesDomain(a, b) || hostMatchesDomain(b, a)
+    }
+
+    private fun hostMatchesDomain(host: String, domain: String): Boolean {
+        if (host == domain) return true
+        val domainLen = domain.length
+        val hostLen = host.length
+        if (hostLen <= domainLen) return false
+        if (host[hostLen - domainLen - 1] != '.') return false
+        return host.regionMatches(hostLen - domainLen, domain, 0, domainLen, ignoreCase = false)
     }
 
     /**
@@ -802,7 +813,7 @@ class AdBlocker(
         val targetHost = extractHostLower(targetUrl) ?: return false
         if (isAllowlistedHost(targetHost)) return false
 
-        val cleanPageHost = pageHost?.lowercase(Locale.ROOT)?.trimEnd('.')
+        val cleanPageHost = AbpFilterEngine.normalizeHost(pageHost)
         if (cleanPageHost != null && isSameHostOrSite(targetHost, cleanPageHost)) {
             return false
         }
@@ -885,7 +896,7 @@ class AdBlocker(
     }
 
     fun isHostBlocked(host: String): Boolean {
-        val clean = host.lowercase(Locale.ROOT).trimEnd('.')
+        val clean = AbpFilterEngine.normalizeHost(host) ?: return false
         if (clean in blockedHosts) return true
         var dotIdx = clean.indexOf('.')
         while (dotIdx != -1) {
@@ -952,23 +963,7 @@ class AdBlocker(
                 .toByteArray()
         private val CORS_HEADERS = mapOf("Access-Control-Allow-Origin" to "*")
 
-        fun extractHostLower(url: String): String? {
-            val schemeIdx = url.indexOf("://")
-            if (schemeIdx < 0) return null
-            val hostStart = schemeIdx + 3
-            var hostEnd = url.length
-            for (i in hostStart until url.length) {
-                val c = url[i]
-                if (c == '/' || c == '?' || c == '#' || c == ':') {
-                    hostEnd = i
-                    break
-                }
-            }
-            if (hostEnd <= hostStart) return null
-            val rawHost = url.substring(hostStart, hostEnd).lowercase(Locale.ROOT).trimEnd('.')
-            val atIdx = rawHost.lastIndexOf('@')
-            return if (atIdx >= 0) rawHost.substring(atIdx + 1).ifEmpty { null } else rawHost
-        }
+        fun extractHostLower(url: String): String? = AbpFilterEngine.extractHostLower(url)
 
         private fun findPathStart(url: String): Int {
             val schemeIdx = url.indexOf("://")
@@ -983,6 +978,14 @@ class AdBlocker(
 
         private val POPUP_JS = """
             (function() {
+                if (window.__d1dmPopupBootstrap) {
+                    if (typeof window.__d1dmPatchFrames === 'function') {
+                        try { window.__d1dmPatchFrames(); } catch (e) {}
+                    }
+                    return;
+                }
+                window.__d1dmPopupBootstrap = true;
+
                 var popRe = /(doubleclick|googlesyndication|adsterra|exoclick|propeller|monetag|popads|popcash|clickadu|hilltopads|tsyndicate|realsrv|magsrv|juicyads|trafficjunky|trafficstars|trafficfactory|traficfactory|strpst|crakrevenue|twinred|twinrdsrv|irtyd|adspyglass|rollerads|admaven|galaksion|evadav|richads|onclickmax|onclickalgo|afu\.php|ntfc\.php|zoneid=|clickid=|click_id=|aff_id=|subid=|popunder|\/go\/|\/out\/|\/away\/|^intent:|^market:|^tg:|^whatsapp:)/i;
 
                 function removeMetaRefreshes(doc) {
@@ -994,7 +997,7 @@ class AdBlocker(
                             var m = content.match(/url\s*=\s*['"]?([^'"\s;>]+)/i);
                             if (m && m[1]) {
                                 var target = m[1];
-                                if (popRe.test(target) || (target.indexOf('http') === 0 && doc.location && target.indexOf(doc.location.hostname) === -1)) {
+                                if (popRe.test(target)) {
                                     metas[i].parentNode && metas[i].parentNode.removeChild(metas[i]);
                                 }
                             }
@@ -1157,6 +1160,7 @@ class AdBlocker(
                     } catch (e) {}
                 }
 
+                window.__d1dmPatchFrames = patchAccessibleFrames;
                 patchWin(window);
                 patchAccessibleFrames();
                 setTimeout(patchAccessibleFrames, 700);
@@ -1167,6 +1171,8 @@ class AdBlocker(
             (function() {
                 var host = (location.hostname || '').toLowerCase();
                 if (host.indexOf('youtube.com') === -1 && host.indexOf('youtu.be') === -1) return;
+                if (window.__d1dmYtAdStripInit) return;
+                window.__d1dmYtAdStripInit = true;
 
                 function sanitizePlayerPayload(obj) {
                     if (!obj || typeof obj !== 'object') return obj;
@@ -1245,10 +1251,14 @@ class AdBlocker(
 
         private val AD_COSMETIC_JS = """
             (function() {
-                if (!document.getElementById('__d1dm_ad_css')) {
-                    var style = document.createElement('style');
-                    style.id = '__d1dm_ad_css';
-                    style.textContent = [
+                function ensureStyle() {
+                    try {
+                        if (document.getElementById('__d1dm_ad_css')) return true;
+                        var target = document.head || document.documentElement;
+                        if (!target) return false;
+                        var style = document.createElement('style');
+                        style.id = '__d1dm_ad_css';
+                        style.textContent = [
                         '#tads',
                         '#tadsb',
                         '.uEierd',
@@ -1394,183 +1404,23 @@ class AdBlocker(
                         '[data-testid^="ads-"]',
                         '[data-testid*="-ad-"]',
                         '[data-testid$="-ad"]'
-                    ].join(',') + ' { display: none !important; visibility: hidden !important; width: 0 !important; height: 0 !important; min-width: 0 !important; min-height: 0 !important; max-height: 0 !important; margin: 0 !important; padding: 0 !important; border: none !important; overflow: hidden !important; pointer-events: none !important; }';
-                    var target = document.head || document.documentElement;
-                    if (target) target.appendChild(style);
-                }
-
-                if (window.__d1dmAdSweepInit) {
-                    if (window.__d1dmSweepAdNodes) window.__d1dmSweepAdNodes();
-                    return;
-                }
-                window.__d1dmAdSweepInit = true;
-
-                var adUrlRe = /(^|[/.])(doubleclick|googlesyndication|googleadservices|adservice|adserver|adsystem|adnxs|criteo|taboola|outbrain|mgid|exoclick|exdynsrv|adsterra|highperformanceformat|profitabledisplaynetwork|topcreativeformat|popads|popcash|propellerads|monetag|admaven|adcash|tsyndicate|magsrv|realsrv|juicyads|trafficjunky|trafficstars|hilltopads|clickadu|revcontent|adskeeper|pubmatic|openx|rubiconproject|smartadserver|mediavine|ezoic|freestar|nitropay|vidoomy|seedtag|teads|connatix|aniview|adspyglass|bidgear|galaksion|evadav|richads|aclk|pagead|popunder|preroll|vast|vpaid|afu\.php|ntfc\.php)([/.?=&]|$)/i;
-
-                function isProtected(el) {
-                    if (!el) return true;
-                    var tag = el.tagName;
-                    if (tag === 'BODY' || tag === 'HTML' || tag === 'MAIN' || tag === 'ARTICLE' || tag === 'NAV' ||
-                        tag === 'HEADER' || tag === 'FOOTER' || tag === 'SECTION' || tag === 'FORM' ||
-                        tag === 'UL' || tag === 'OL' || tag === 'TABLE' || tag === 'TBODY' || tag === 'TR' || tag === 'TD' ||
-                        tag === 'VIDEO' || tag === 'AUDIO') return true;
-                    var id = (el.id || '').toLowerCase();
-                    if (id === 'movie_player' || id === 'player' || id === 'app' || id === 'content') return true;
-                    var role = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();
-                    return role === 'main' || role === 'navigation' || role === 'region';
-                }
-
-                function hideNode(el) {
-                    if (isProtected(el) || el.__d1dmHidden) return;
-                    el.__d1dmHidden = true;
-                    el.style.setProperty('display', 'none', 'important');
-                    el.style.setProperty('height', '0', 'important');
-                    el.style.setProperty('min-height', '0', 'important');
-                    el.style.setProperty('margin', '0', 'important');
-                    el.style.setProperty('padding', '0', 'important');
-                    el.style.setProperty('pointer-events', 'none', 'important');
-                }
-
-                function hasRealContent(el) {
-                    if (el.children && el.children.length > 1) return true;
-                    if (el.querySelector && el.querySelector('video, audio, input, textarea, select, canvas, article, main, img, h1, h2, h3, p')) return true;
-                    var txt = (el.textContent || '').trim();
-                    return txt.length > 24;
-                }
-
-                function collapseWithParents(el) {
-                    if (isProtected(el)) return;
-                    hideNode(el);
-                    var parent = el.parentElement;
-                    for (var depth = 0; depth < 2 && parent; depth++) {
-                        if (isProtected(parent) || hasRealContent(parent)) break;
-                        hideNode(parent);
-                        parent = parent.parentElement;
-                    }
-                }
-
-                function rectsOverlapRatio(a, b) {
-                    var ix = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
-                    var iy = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
-                    var area = b.width * b.height;
-                    return area > 0 ? (ix * iy) / area : 0;
-                }
-
-                function isPlayerControlNode(el) {
-                    if (!el) return false;
-                    var tag = el.tagName;
-                    if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT') return true;
-                    var role = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();
-                    if (role === 'slider' || role === 'progressbar' || role === 'button') return true;
-                    var cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
-                    if ((cls.indexOf('vjs-') !== -1 || cls.indexOf('plyr') !== -1 || cls.indexOf('jw-') !== -1 ||
-                        cls.indexOf('ytp-') !== -1 || cls.indexOf('mejs-') !== -1 || cls.indexOf('shaka-') !== -1) &&
-                        cls.indexOf('-ad') === -1 && cls.indexOf('ad-') === -1 && cls.indexOf('overlay-ad') === -1) {
+                        ].join(',') + ' { display: none !important; visibility: hidden !important; width: 0 !important; height: 0 !important; min-width: 0 !important; min-height: 0 !important; max-height: 0 !important; margin: 0 !important; padding: 0 !important; border: none !important; overflow: hidden !important; pointer-events: none !important; }';
+                        target.appendChild(style);
                         return true;
+                    } catch (e) {
+                        return false;
                     }
-                    return !!(el.closest && el.closest('.vjs-control-bar, .plyr__controls, .jw-controls, .ytp-chrome-bottom, .ytp-chrome-top'));
                 }
 
-                var checkedOverlays = typeof WeakSet === 'function' ? new WeakSet() : null;
-
-                function neutralizeTransparentOverlays() {
-                    try {
-                        var videos = document.querySelectorAll('video');
-                        var hasVideo = videos.length > 0;
-                        var vw = window.innerWidth || 360;
-                        var vh = window.innerHeight || 640;
-                        var videoRects = [];
-                        for (var v = 0; v < videos.length && v < 6; v++) {
-                            var vr = videos[v].getBoundingClientRect();
-                            if (vr.width > 120 && vr.height > 80) {
-                                videoRects.push(vr);
-                            }
-                        }
-
-                        var candidateSet = [];
-                        var seenSet = typeof Set === 'function' ? new Set() : null;
-                        function addCandidate(node) {
-                            if (!node || node.__d1dmHidden) return;
-                            if (checkedOverlays && checkedOverlays.has(node)) return;
-                            if (seenSet) {
-                                if (seenSet.has(node)) return;
-                                seenSet.add(node);
-                            }
-                            candidateSet.push(node);
-                        }
-
-                        var baseNodes = document.querySelectorAll(
-                            'body > div[style*="fixed"], body > a[target="_blank"], body > aside[style*="fixed"], ' +
-                            '[class*="overlay" i], [class*="interstitial" i], [id*="overlay" i], ' +
-                            'div[style*="z-index"]'
-                        );
-                        for (var i = 0; i < baseNodes.length && i < 60; i++) addCandidate(baseNodes[i]);
-
-                        if (hasVideo) {
-                            for (var v2 = 0; v2 < videos.length && v2 < 4; v2++) {
-                                var p = videos[v2].parentElement;
-                                for (var d = 0; d < 2 && p && p !== document.body; d++) {
-                                    var kids = p.children || [];
-                                    for (var k = 0; k < kids.length && k < 15; k++) {
-                                        if (kids[k] !== videos[v2] && !kids[k].contains(videos[v2])) {
-                                            addCandidate(kids[k]);
-                                        }
-                                    }
-                                    p = p.parentElement;
-                                }
-                            }
-                        }
-
-                        for (var idx = 0; idx < candidateSet.length && idx < 80; idx++) {
-                            var el = candidateSet[idx];
-                            if (checkedOverlays) checkedOverlays.add(el);
-                            if (isProtected(el) || isPlayerControlNode(el)) continue;
-                            if (el.querySelector && el.querySelector('video, .vjs-control-bar, .plyr__controls, .jw-controls')) continue;
-                            var cs = window.getComputedStyle(el);
-                            if (cs.position !== 'fixed' && cs.position !== 'absolute') continue;
-                            var z = parseInt(cs.zIndex, 10);
-                            if (isNaN(z) || z < 5) continue;
-                            var r = el.getBoundingClientRect();
-                            if (r.width < 24 || r.height < 24) continue;
-
-                            var coversScreen = cs.position === 'fixed' && r.width >= vw * 0.7 && r.height >= vh * 0.5;
-                            var coversAnyVideo = false;
-                            for (var vrIdx = 0; vrIdx < videoRects.length; vrIdx++) {
-                                if (rectsOverlapRatio(r, videoRects[vrIdx]) >= 0.45) {
-                                    coversAnyVideo = true;
-                                    break;
-                                }
-                            }
-                            if (!coversScreen && !coversAnyVideo) continue;
-
-                            var hasControlsInside = !!(el.querySelector && el.querySelector('input, button, [role="slider"], .vjs-control-bar, .plyr__controls'));
-                            var isInvisible = !hasControlsInside && (
-                                parseFloat(cs.opacity) < 0.1 ||
-                                (cs.backgroundColor === 'rgba(0, 0, 0, 0)' && (el.textContent || '').trim().length === 0 && !el.querySelector('img, video, input, button'))
-                            );
-                            var hrefAttr = (el.getAttribute && el.getAttribute('href')) || '';
-                            var isAdLink = el.tagName === 'A' && (el.target === '_blank' || hrefAttr.indexOf('http') === 0 || adUrlRe.test(hrefAttr));
-                            var innerAdHref = false;
-                            if (!isAdLink && el.querySelector) {
-                                var adAnchor = el.querySelector('a[target="_blank"], a[href*="http"]');
-                                if (adAnchor && !hasControlsInside && ((adAnchor.textContent || '').trim().length < 24 || adUrlRe.test(adAnchor.href || ''))) {
-                                    innerAdHref = true;
-                                }
-                            }
-                            var clsId = ((typeof el.className === 'string' ? el.className : '') + ' ' + (el.id || '')).toLowerCase();
-                            var looksLikeAdOverlay = /pop|ad-|_ad|adsbox|banner|sponsor|promo|interstitial/.test(clsId) && !hasControlsInside;
-
-                            if (isInvisible || isAdLink || innerAdHref || looksLikeAdOverlay) {
-                                hideNode(el);
-                            }
-                        }
-                    } catch (e) {}
+                if (!ensureStyle()) {
+                    document.addEventListener('DOMContentLoaded', ensureStyle, { once: true });
                 }
+
+                var host = (location.hostname || '').toLowerCase();
+                if (host.indexOf('youtube.com') === -1 && host.indexOf('youtu.be') === -1) return;
 
                 function skipYouTubeAds() {
                     try {
-                        var host = (location.hostname || '').toLowerCase();
-                        if (host.indexOf('youtube.com') === -1) return;
                         var player = document.getElementById('movie_player');
                         if (!player) return;
                         if (player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting')) {
@@ -1620,67 +1470,30 @@ class AdBlocker(
                     } catch (e) {}
                 }
 
-                function sweepAdNodes() {
+                window.__d1dmYtAdTick = skipYouTubeAds;
+
+                function observePlayer() {
                     try {
-                        var candidates = document.querySelectorAll(
-                            'iframe, ins.adsbygoogle, ins[data-ad-status], amp-ad, amp-embed, amp-sticky-ad, ' +
-                            '[data-ad-slot], [data-google-query-id], [data-ad], [data-ads], ' +
-                            '.ad-banner, .ad-container, .ad-wrapper, .ad-slot, .adsbox, ' +
-                            '.sticky-ad, .floating-ad, .bottom-ad, .top-ad, .mgbox, .OUTBRAIN, .trc_rbox_container, ' +
-                            'ytm-ad-slot-renderer, ytm-companion-slot-renderer, ytd-ad-slot-renderer'
-                        );
-                        for (var i = 0; i < candidates.length && i < 120; i++) {
-                            var el = candidates[i];
-                            if (el.__d1dmHidden || isProtected(el)) continue;
-                            if (el.tagName === 'IFRAME') {
-                                var src = el.getAttribute('src') || el.getAttribute('data-src') || '';
-                                if (adUrlRe.test(src) || !src) collapseWithParents(el);
-                            } else if (el.matches && el.matches('ins.adsbygoogle, ins[data-ad-status], amp-ad, amp-embed, amp-sticky-ad, .mgbox, .OUTBRAIN, .trc_rbox_container, ytm-ad-slot-renderer, ytm-companion-slot-renderer, ytd-ad-slot-renderer')) {
-                                collapseWithParents(el);
-                            } else if (!hasRealContent(el)) {
-                                collapseWithParents(el);
-                            }
+                        var player = document.getElementById('movie_player');
+                        if (!player) return;
+                        if (!window.__d1dmYtAdObserver && window.MutationObserver) {
+                            window.__d1dmYtAdObserver = new MutationObserver(function() { skipYouTubeAds(); });
+                            window.__d1dmYtAdObserver.observe(player, { attributes: true, attributeFilter: ['class'] });
                         }
-                        neutralizeTransparentOverlays();
                         skipYouTubeAds();
                     } catch (e) {}
                 }
 
-                window.__d1dmSweepAdNodes = sweepAdNodes;
-                if (document.readyState === 'loading') {
-                    document.addEventListener('DOMContentLoaded', sweepAdNodes, { once: true });
-                } else {
-                    sweepAdNodes();
-                }
-
-                if (window.MutationObserver && !window.__d1dmAdObserver) {
-                    var timer = null;
-                    var scheduleSweep = function() {
-                        if (timer) return;
-                        timer = setTimeout(function() {
-                            timer = null;
-                            if (typeof requestIdleCallback === 'function') {
-                                requestIdleCallback(sweepAdNodes, { timeout: 600 });
-                            } else {
-                                sweepAdNodes();
-                            }
-                        }, 1100);
-                    };
-                    window.__d1dmAdObserver = new MutationObserver(function(mutations) {
-                        for (var m = 0; m < mutations.length; m++) {
-                            var added = mutations[m].addedNodes;
-                            for (var n = 0; n < added.length; n++) {
-                                if (added[n].nodeType === 1) {
-                                    scheduleSweep();
-                                    return;
-                                }
-                            }
-                        }
-                    });
-                    var rootNode = document.documentElement || document.body;
-                    if (rootNode) {
-                        window.__d1dmAdObserver.observe(rootNode, { childList: true, subtree: true });
+                if (!window.__d1dmYtCosmeticInit) {
+                    window.__d1dmYtCosmeticInit = true;
+                    if (document.readyState === 'loading') {
+                        document.addEventListener('DOMContentLoaded', observePlayer, { once: true });
+                    } else {
+                        observePlayer();
                     }
+                    setTimeout(observePlayer, 1200);
+                } else {
+                    observePlayer();
                 }
             })();
         """.trimIndent()
@@ -1779,14 +1592,7 @@ class AdBlocker(
                                     try { (0, eval)(procJs); } catch (e) {}
                                 }
                             }
-                            var runCosmetic = function() {
-                                $AD_COSMETIC_JS
-                            };
-                            if (document.readyState === 'loading') {
-                                document.addEventListener('DOMContentLoaded', runCosmetic, { once: true });
-                            } else {
-                                runCosmetic();
-                            }
+                            $AD_COSMETIC_JS
                         }
                     } catch (e) {}
                     try {
@@ -1803,13 +1609,23 @@ class AdBlocker(
                 .replace("'", "\\'")
             return """
                 (function() {
-                    if (document.getElementById('__d1dm_csp_meta')) return;
-                    var meta = document.createElement('meta');
-                    meta.id = '__d1dm_csp_meta';
-                    meta.httpEquiv = 'Content-Security-Policy';
-                    meta.content = '$joined';
-                    var target = document.head || document.documentElement;
-                    if (target) target.appendChild(meta);
+                    var inject = function() {
+                        try {
+                            if (document.getElementById('__d1dm_csp_meta')) return;
+                            var target = document.head || document.documentElement;
+                            if (!target) return;
+                            var meta = document.createElement('meta');
+                            meta.id = '__d1dm_csp_meta';
+                            meta.httpEquiv = 'Content-Security-Policy';
+                            meta.content = '$joined';
+                            target.appendChild(meta);
+                        } catch (e) {}
+                    };
+                    if (document.head || document.documentElement) {
+                        inject();
+                    } else {
+                        document.addEventListener('DOMContentLoaded', inject, { once: true });
+                    }
                 })();
             """.trimIndent()
         }

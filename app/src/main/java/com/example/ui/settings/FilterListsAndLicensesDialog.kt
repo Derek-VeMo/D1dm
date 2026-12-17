@@ -219,6 +219,13 @@ fun FilterListsAndLicensesDialog(
                         }
                         item {
                             LicenseItemCard(
+                                title = "ABP Anti-Circumvention & uBlock Badware",
+                                license = "GPL-3.0",
+                                description = "Anuncios de circunvención que evaden bloqueadores (eyeo/ABP) y sitios con riesgo de adware/malware o robo de credenciales (uBlock Origin)."
+                            )
+                        }
+                        item {
+                            LicenseItemCard(
                                 title = "Fanboy Annoyances & uBlock Origin Filters",
                                 license = "GPL-3.0",
                                 description = "Eliminación de elementos intrusivos, widgets sociales, avisos de cookies y desvíos molestos."

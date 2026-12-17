@@ -90,6 +90,7 @@ class FilterListManager(
     }
 
     suspend fun toggleList(id: FilterListId, enabled: Boolean) = withContext(Dispatchers.IO) {
+        if (_listsState.value.firstOrNull { it.id == id }?.enabled == enabled) return@withContext
         var shouldDownload = false
         val rulesAfterToggle = ioMutex.withLock {
             ensureDir()
@@ -119,11 +120,13 @@ class FilterListManager(
                     async { fetchAndPersistList(id) }
                 }.awaitAll()
             }
-            allSucceeded = results.all { it }
-            val combined = ioMutex.withLock {
-                loadEnabledRulesLocked(_listsState.value)
+            allSucceeded = results.all { it != null }
+            if (results.any { it?.changed == true }) {
+                val combined = ioMutex.withLock {
+                    loadEnabledRulesLocked(_listsState.value)
+                }
+                adBlocker.reloadFilterPacks(combined)
             }
-            adBlocker.reloadFilterPacks(combined)
         } finally {
             _isUpdating.value = false
         }
@@ -133,20 +136,20 @@ class FilterListManager(
     suspend fun updateList(id: FilterListId): Boolean = withContext(Dispatchers.IO) {
         _isUpdating.value = true
         try {
-            val ok = fetchAndPersistList(id)
-            if (ok) {
+            val outcome = fetchAndPersistList(id)
+            if (outcome?.changed == true) {
                 val combined = ioMutex.withLock {
                     loadEnabledRulesLocked(_listsState.value)
                 }
                 adBlocker.reloadFilterPacks(combined)
             }
-            ok
+            outcome != null
         } finally {
             _isUpdating.value = false
         }
     }
 
-    private suspend fun fetchAndPersistList(id: FilterListId): Boolean {
+    private suspend fun fetchAndPersistList(id: FilterListId): FetchOutcome? {
         markListUpdating(id, true, null)
         val url = urlOverrides[id] ?: id.downloadUrl
         val cachedFile = listFile(id)
@@ -224,11 +227,11 @@ class FilterListManager(
                     _listsState.value = updated
                     writeMetadataLocked(updated)
                 }
-                true
+                outcome
             },
             onFailure = { err ->
                 markListUpdating(id, false, err.message ?: "Error al descargar")
-                false
+                null
             }
         )
     }
@@ -357,9 +360,13 @@ class FilterListManager(
         return true
     }
 
-    private sealed class FetchOutcome(val ruleCount: Int, val etag: String?) {
-        class Updated(ruleCount: Int, etag: String?) : FetchOutcome(ruleCount, etag)
-        class NotModified(ruleCount: Int, etag: String?) : FetchOutcome(ruleCount, etag)
+    private sealed class FetchOutcome(
+        val ruleCount: Int,
+        val etag: String?,
+        val changed: Boolean
+    ) {
+        class Updated(ruleCount: Int, etag: String?) : FetchOutcome(ruleCount, etag, changed = true)
+        class NotModified(ruleCount: Int, etag: String?) : FetchOutcome(ruleCount, etag, changed = false)
     }
 
     companion object {

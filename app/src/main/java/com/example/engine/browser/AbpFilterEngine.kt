@@ -1,5 +1,6 @@
 package com.example.engine.browser
 
+import com.example.domain.model.BlockingStrengthMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -299,7 +300,19 @@ class AbpFilterEngine {
         _engineRuleStats.value = it.stats
     }
 
-    private val decisionCache = ConcurrentHashMap<String, AdBlockDecision>()
+    /**
+     * uBO-style opt-in third-party blocking intensity. [BlockingStrengthMode.EASY] (default)
+     * only applies filter-list rules; stronger modes additionally block third-party scripts,
+     * iframes, or all third-party content. Changing it invalidates cached decisions.
+     */
+    @Volatile
+    var blockingStrength: BlockingStrengthMode = BlockingStrengthMode.EASY
+        set(value) {
+            if (field != value) {
+                field = value
+                compiledIndex.decisionCache.clear()
+            }
+        }
 
     private data class CosmeticRule(
         val selector: String,
@@ -336,26 +349,34 @@ class AbpFilterEngine {
         val genericScriptlets: List<ScriptletRule>,
         val scriptletsByDomain: Map<String, List<ScriptletRule>>,
         val scriptletExceptByDomain: Map<String, List<String>>,
-        val stats: EngineRuleStats
+        val stats: EngineRuleStats,
+        // Version-scoped caches: discarded automatically whenever rules are recompiled
+        val decisionCache: ConcurrentHashMap<String, AdBlockDecision> = ConcurrentHashMap(),
+        val cosmeticCssCache: ConcurrentHashMap<String, String> = ConcurrentHashMap(),
+        val proceduralCache: ConcurrentHashMap<String, String> = ConcurrentHashMap(),
+        val scriptletCache: ConcurrentHashMap<String, String> = ConcurrentHashMap()
     )
 
+    @Synchronized
     fun reloadRules(extraRules: List<String>) {
-        currentCustomRules = extraRules
+        val nextCustom = extraRules.toList()
+        if (nextCustom == currentCustomRules) return
+        currentCustomRules = nextCustom
         val nextIndex = compileRules(DEFAULT_ABP_RULES + currentListRules + currentCustomRules)
         compiledIndex = nextIndex
         _engineRuleStats.value = nextIndex.stats
-        decisionCache.clear()
     }
 
+    @Synchronized
     fun reloadFilterPacks(packRules: List<String>, customRules: List<String>? = null) {
-        currentListRules = packRules
-        if (customRules != null) {
-            currentCustomRules = customRules
-        }
+        val nextPacks = packRules.toList()
+        val nextCustom = customRules?.toList() ?: currentCustomRules
+        if (nextPacks == currentListRules && nextCustom == currentCustomRules) return
+        currentListRules = nextPacks
+        currentCustomRules = nextCustom
         val nextIndex = compileRules(DEFAULT_ABP_RULES + currentListRules + currentCustomRules)
         compiledIndex = nextIndex
         _engineRuleStats.value = nextIndex.stats
-        decisionCache.clear()
     }
 
     fun setPersistedPausedDomains(domains: Set<String>) {
@@ -444,7 +465,7 @@ class AbpFilterEngine {
             matchedRule = matchedRule,
             category = category
         )
-        val deque = logDequesByTab.getOrPut(tabId) { ArrayDeque(MAX_LOGS_PER_TAB + 2) }
+        val deque = logDequesByTab.computeIfAbsent(tabId) { ArrayDeque(MAX_LOGS_PER_TAB + 2) }
         val logSnapshot = synchronized(deque) {
             deque.addFirst(entry)
             while (deque.size > MAX_LOGS_PER_TAB) {
@@ -476,16 +497,29 @@ class AbpFilterEngine {
         if (cleanPageHost != null && isDomainPaused(cleanPageHost, tabId, isIncognito)) {
             return AdBlockDecision(blocked = false)
         }
-
         val reqHost = extractHostLower(requestUrl) ?: return AdBlockDecision(blocked = false)
+        return evaluateNormalizedRequest(requestUrl, reqHost, cleanPageHost, resourceType)
+    }
 
+    /**
+     * Hot-path entry point for callers (like [AdBlocker]) that already normalized the page host,
+     * checked the per-tab pause state, and extracted the request host once.
+     */
+    internal fun evaluateNormalizedRequest(
+        requestUrl: String,
+        reqHost: String,
+        cleanPageHost: String?,
+        resourceType: RequestResourceType
+    ): AdBlockDecision {
         // Never block critical login/SSO/CAPTCHA/payment flows
         if (matchesHostSet(reqHost, AUTH_AND_PAYMENT_ALLOWLIST)) {
             return AdBlockDecision(blocked = false)
         }
 
         // YouTube ad videoplayback suppression while keeping main video stream intact
-        if (reqHost.endsWith("googlevideo.com") && isYouTubeAdVideoPlayback(requestUrl)) {
+        if ((reqHost == "googlevideo.com" || hostMatchesDomain(reqHost, "googlevideo.com")) &&
+            isYouTubeAdVideoPlayback(requestUrl)
+        ) {
             return AdBlockDecision(
                 blocked = true,
                 matchedRule = "||googlevideo.com/videoplayback*&ctier=L|oad=|adformat=",
@@ -493,26 +527,25 @@ class AbpFilterEngine {
             )
         }
 
-        val isThirdParty = cleanPageHost != null && !isSameSite(reqHost, cleanPageHost)
-        val cacheKey = "${reqHost}|${cleanPageHost.orEmpty()}|${resourceType.ordinal}|${requestUrl.length}|${requestUrl.hashCode()}"
-        decisionCache[cacheKey]?.let { return it }
-
         val idx = compiledIndex
+        val isThirdParty = cleanPageHost != null && !isSameSite(reqHost, cleanPageHost)
+        val cacheKey = "${cleanPageHost.orEmpty()}|${resourceType.ordinal}|$requestUrl"
+        idx.decisionCache[cacheKey]?.let { return it }
 
         // 0. O(1) pure allowlist domain check
         val matchedPureAllow = findMatchingHostInSet(reqHost, idx.pureAllowHosts)
         if (matchedPureAllow != null) {
             val allowed = AdBlockDecision(blocked = false, matchedRule = "@@||$matchedPureAllow^")
-            cacheDecision(cacheKey, allowed)
+            cacheDecision(idx, cacheKey, allowed)
             return allowed
         }
 
         // 1. Check exception (@@) host-indexed + token-indexed + tiny fallback rules
-        val allowHostCandidates = collectHostRules(reqHost, idx.allowByHost)
+        val allowHostCandidates = collectHostEntries(reqHost, idx.allowByHost)
         for (rule in allowHostCandidates) {
             if (matchesRule(rule, requestUrl, reqHost, cleanPageHost, isThirdParty, resourceType)) {
                 val allowed = AdBlockDecision(blocked = false, matchedRule = rule.rawRule)
-                cacheDecision(cacheKey, allowed)
+                cacheDecision(idx, cacheKey, allowed)
                 return allowed
             }
         }
@@ -527,7 +560,7 @@ class AbpFilterEngine {
                 for (rule in bucket) {
                     if (matchesRule(rule, requestUrl, reqHost, cleanPageHost, isThirdParty, resourceType)) {
                         val allowed = AdBlockDecision(blocked = false, matchedRule = rule.rawRule)
-                        cacheDecision(cacheKey, allowed)
+                        cacheDecision(idx, cacheKey, allowed)
                         return allowed
                     }
                 }
@@ -536,8 +569,30 @@ class AbpFilterEngine {
         for (rule in idx.fallbackAllowRules) {
             if (matchesRule(rule, requestUrl, reqHost, cleanPageHost, isThirdParty, resourceType)) {
                 val allowed = AdBlockDecision(blocked = false, matchedRule = rule.rawRule)
-                cacheDecision(cacheKey, allowed)
+                cacheDecision(idx, cacheKey, allowed)
                 return allowed
+            }
+        }
+
+        // 1b. uBO-style blocking strength: opt-in third-party blocking beyond the filter lists.
+        // Runs only after every exception/allow rule has been given a chance to whitelist.
+        // isThirdParty is only ever true when cleanPageHost != null.
+        if (blockingStrength != BlockingStrengthMode.EASY && isThirdParty) {
+            val blockByStrength = when (blockingStrength) {
+                BlockingStrengthMode.MEDIUM ->
+                    resourceType == RequestResourceType.SCRIPT ||
+                        resourceType == RequestResourceType.SUBDOCUMENT
+                BlockingStrengthMode.HARD -> true
+                BlockingStrengthMode.EASY -> false
+            }
+            if (blockByStrength) {
+                val blocked = AdBlockDecision(
+                    blocked = true,
+                    matchedRule = "[strength:${blockingStrength.id}] $resourceType 3rd-party",
+                    category = BlockCategory.TRACKER
+                )
+                cacheDecision(idx, cacheKey, blocked)
+                return blocked
             }
         }
 
@@ -549,7 +604,7 @@ class AbpFilterEngine {
                 matchedRule = "||$matchedPureBlock^",
                 category = categorizeHost(matchedPureBlock)
             )
-            cacheDecision(cacheKey, blocked)
+            cacheDecision(idx, cacheKey, blocked)
             return blocked
         }
         if (isThirdParty) {
@@ -560,13 +615,13 @@ class AbpFilterEngine {
                     matchedRule = "||$matchedPure3p^\$third-party",
                     category = categorizeHost(matchedPure3p)
                 )
-                cacheDecision(cacheKey, blocked)
+                cacheDecision(idx, cacheKey, blocked)
                 return blocked
             }
         }
 
         // 3. Check host-indexed blocking rules (rules with path or options)
-        val hostRules = collectHostRules(reqHost, idx.blockByHost)
+        val hostRules = collectHostEntries(reqHost, idx.blockByHost)
         for (rule in hostRules) {
             if (matchesRule(rule, requestUrl, reqHost, cleanPageHost, isThirdParty, resourceType)) {
                 val blocked = AdBlockDecision(
@@ -574,7 +629,7 @@ class AbpFilterEngine {
                     matchedRule = rule.rawRule,
                     category = rule.category
                 )
-                cacheDecision(cacheKey, blocked)
+                cacheDecision(idx, cacheKey, blocked)
                 return blocked
             }
         }
@@ -590,7 +645,7 @@ class AbpFilterEngine {
                             matchedRule = rule.rawRule,
                             category = rule.category
                         )
-                        cacheDecision(cacheKey, blocked)
+                        cacheDecision(idx, cacheKey, blocked)
                         return blocked
                     }
                 }
@@ -605,13 +660,13 @@ class AbpFilterEngine {
                     matchedRule = rule.rawRule,
                     category = rule.category
                 )
-                cacheDecision(cacheKey, blocked)
+                cacheDecision(idx, cacheKey, blocked)
                 return blocked
             }
         }
 
         val cleanDecision = AdBlockDecision(blocked = false)
-        cacheDecision(cacheKey, cleanDecision)
+        cacheDecision(idx, cacheKey, cleanDecision)
         return cleanDecision
     }
 
@@ -644,21 +699,26 @@ class AbpFilterEngine {
         if (matchesHostSet(cleanHost, AUTH_AND_PAYMENT_ALLOWLIST)) return ""
 
         val idx = compiledIndex
-        val excludedSelectors = collectHostStrings(cleanHost, idx.cosmeticExceptByDomain).toHashSet()
-        val selectors = LinkedHashSet<String>()
+        return cachedHostValue(idx.cosmeticCssCache, cleanHost) {
+            val excludedSelectors = collectHostEntries(cleanHost, idx.cosmeticExceptByDomain).toHashSet()
+            val selectors = LinkedHashSet<String>()
 
-        idx.genericCosmeticSelectors.forEach { sel ->
-            if (sel !in excludedSelectors) selectors.add(sel)
-        }
-        collectHostCosmetics(cleanHost, idx.cosmeticHideByDomain).forEach { rule ->
-            val excluded = rule.excludeDomains.isNotEmpty() && matchesHostSet(cleanHost, rule.excludeDomains)
-            if (!excluded && rule.selector !in excludedSelectors) {
-                selectors.add(rule.selector)
+            idx.genericCosmeticSelectors.forEach { sel ->
+                if (sel !in excludedSelectors) selectors.add(sel)
+            }
+            collectHostEntries(cleanHost, idx.cosmeticHideByDomain).forEach { rule ->
+                val excluded = rule.excludeDomains.isNotEmpty() && matchesHostSet(cleanHost, rule.excludeDomains)
+                if (!excluded && rule.selector !in excludedSelectors) {
+                    selectors.add(rule.selector)
+                }
+            }
+            if (selectors.isEmpty()) {
+                ""
+            } else {
+                selectors.take(600).joinToString(",") +
+                    "{display:none!important;visibility:hidden!important;height:0!important;min-height:0!important;margin:0!important;padding:0!important;}"
             }
         }
-        if (selectors.isEmpty()) return ""
-        return selectors.take(600).joinToString(",") +
-            "{display:none!important;visibility:hidden!important;height:0!important;min-height:0!important;margin:0!important;padding:0!important;}"
     }
 
     fun getProceduralCosmeticJsForHost(
@@ -671,48 +731,54 @@ class AbpFilterEngine {
         if (matchesHostSet(cleanHost, AUTH_AND_PAYMENT_ALLOWLIST)) return ""
 
         val idx = compiledIndex
-        val rules = collectHostProcedural(cleanHost, idx.proceduralCosmeticsByDomain)
-            .filter { rule -> rule.excludeDomains.isEmpty() || !matchesHostSet(cleanHost, rule.excludeDomains) }
-            .take(25)
-        if (rules.isEmpty()) return ""
-
-        val specsJson = rules.joinToString(",") { r ->
-            val sel = jsQuote(r.selector)
-            val arg = jsQuote(r.arg)
-            val act = jsQuote(r.action.name)
-            "[$sel,$act,$arg]"
-        }
-        return """
-            (function(){
-                var specs=[$specsJson];
-                if(!specs.length)return;
-                function applyProc(){
-                    for(var i=0;i<specs.length;i++){
-                        var sel=specs[i][0],act=specs[i][1],arg=specs[i][2];
-                        try{
-                            var els=document.querySelectorAll(sel);
-                            for(var j=0;j<els.length&&j<60;j++){
-                                var el=els[j];
-                                if(act==='HAS_TEXT'){
-                                    if((el.textContent||'').indexOf(arg)!==-1){el.style.setProperty('display','none','important');}
-                                }else if(act==='UPWARD'){
-                                    var steps=parseInt(arg,10)||1;
-                                    var target=el;
-                                    while(steps>0&&target&&target.parentElement&&target.parentElement!==document.body){target=target.parentElement;steps--;}
-                                    if(target&&target!==document.body){target.style.setProperty('display','none','important');}
-                                }else if(act==='REMOVE'){
-                                    if(el.parentNode)el.parentNode.removeChild(el);
-                                }else if(act==='STYLE'){
-                                    el.style.cssText+=';'+arg;
-                                }
-                            }
-                        }catch(e){}
-                    }
+        return cachedHostValue(idx.proceduralCache, cleanHost) {
+            val rules = collectHostEntries(cleanHost, idx.proceduralCosmeticsByDomain)
+                .filter { rule -> rule.excludeDomains.isEmpty() || !matchesHostSet(cleanHost, rule.excludeDomains) }
+                .take(25)
+            if (rules.isEmpty()) {
+                ""
+            } else {
+                val specsJson = rules.joinToString(",") { r ->
+                    val sel = jsQuote(r.selector)
+                    val arg = jsQuote(r.arg)
+                    val act = jsQuote(r.action.name)
+                    "[$sel,$act,$arg]"
                 }
-                if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',applyProc,{once:true});}else{applyProc();}
-                setTimeout(applyProc,1200);
-            })();
-        """.trimIndent()
+                """
+                    (function(){
+                        var specs=[$specsJson];
+                        if(!specs.length)return;
+                        if(window.__d1dmProcGuard)return;
+                        window.__d1dmProcGuard=true;
+                        function applyProc(){
+                            for(var i=0;i<specs.length;i++){
+                                var sel=specs[i][0],act=specs[i][1],arg=specs[i][2];
+                                try{
+                                    var els=document.querySelectorAll(sel);
+                                    for(var j=0;j<els.length&&j<60;j++){
+                                        var el=els[j];
+                                        if(act==='HAS_TEXT'){
+                                            if((el.textContent||'').indexOf(arg)!==-1){el.style.setProperty('display','none','important');}
+                                        }else if(act==='UPWARD'){
+                                            var steps=parseInt(arg,10)||1;
+                                            var target=el;
+                                            while(steps>0&&target&&target.parentElement&&target.parentElement!==document.body){target=target.parentElement;steps--;}
+                                            if(target&&target!==document.body){target.style.setProperty('display','none','important');}
+                                        }else if(act==='REMOVE'){
+                                            if(el.parentNode)el.parentNode.removeChild(el);
+                                        }else if(act==='STYLE'){
+                                            el.style.cssText+=';'+arg;
+                                        }
+                                    }
+                                }catch(e){}
+                            }
+                        }
+                        if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',applyProc,{once:true});}else{applyProc();}
+                        setTimeout(applyProc,1200);
+                    })();
+                """.trimIndent()
+            }
+        }
     }
 
     fun getScriptletJsForHost(
@@ -725,22 +791,24 @@ class AbpFilterEngine {
         if (matchesHostSet(cleanHost, AUTH_AND_PAYMENT_ALLOWLIST)) return ""
 
         val idx = compiledIndex
-        val excludedDirectives = collectHostStrings(cleanHost, idx.scriptletExceptByDomain).toHashSet()
-        val active = mutableListOf<ScriptletLibrary.ParsedScriptlet>()
+        return cachedHostValue(idx.scriptletCache, cleanHost) {
+            val excludedDirectives = collectHostEntries(cleanHost, idx.scriptletExceptByDomain).toHashSet()
+            val active = mutableListOf<ScriptletLibrary.ParsedScriptlet>()
 
-        idx.genericScriptlets.forEach { rule ->
-            val excluded = rule.excludeDomains.isNotEmpty() && matchesHostSet(cleanHost, rule.excludeDomains)
-            if (!excluded && rule.parsed.rawDirective !in excludedDirectives) {
-                active.add(rule.parsed)
+            idx.genericScriptlets.forEach { rule ->
+                val excluded = rule.excludeDomains.isNotEmpty() && matchesHostSet(cleanHost, rule.excludeDomains)
+                if (!excluded && rule.parsed.rawDirective !in excludedDirectives) {
+                    active.add(rule.parsed)
+                }
             }
-        }
-        collectHostScriptlets(cleanHost, idx.scriptletsByDomain).forEach { rule ->
-            val excluded = rule.excludeDomains.isNotEmpty() && matchesHostSet(cleanHost, rule.excludeDomains)
-            if (!excluded && rule.parsed.rawDirective !in excludedDirectives) {
-                active.add(rule.parsed)
+            collectHostEntries(cleanHost, idx.scriptletsByDomain).forEach { rule ->
+                val excluded = rule.excludeDomains.isNotEmpty() && matchesHostSet(cleanHost, rule.excludeDomains)
+                if (!excluded && rule.parsed.rawDirective !in excludedDirectives) {
+                    active.add(rule.parsed)
+                }
             }
+            ScriptletLibrary.buildCombinedScript(active)
         }
-        return ScriptletLibrary.buildCombinedScript(active)
     }
 
     /**
@@ -794,103 +862,52 @@ class AbpFilterEngine {
         return rebuilt to removed
     }
 
-    private fun cacheDecision(key: String, decision: AdBlockDecision) {
-        if (decisionCache.size > MAX_DECISION_CACHE_SIZE) {
-            decisionCache.clear()
+    private fun cacheDecision(idx: RuleIndex, key: String, decision: AdBlockDecision) {
+        val cache = idx.decisionCache
+        if (cache.size > MAX_DECISION_CACHE_SIZE) {
+            cache.clear()
         }
-        decisionCache[key] = decision
+        cache[key] = decision
     }
 
-    private fun collectHostRules(
+    private fun cachedHostValue(
+        cache: ConcurrentHashMap<String, String>,
         host: String,
-        map: Map<String, List<CompiledAbpRule>>
-    ): List<CompiledAbpRule> {
+        compute: () -> String
+    ): String {
+        cache[host]?.let { return it }
+        val value = compute()
+        if (cache.size >= MAX_HOST_CACHE_SIZE) {
+            cache.clear()
+        }
+        cache.putIfAbsent(host, value)
+        return value
+    }
+
+    /**
+     * Collects entries stored for [host] and any parent domain, returning the direct list
+     * directly when no parent entries exist to avoid per-request list copies.
+     */
+    private fun <T> collectHostEntries(
+        host: String,
+        map: Map<String, List<T>>
+    ): List<T> {
         if (map.isEmpty()) return emptyList()
         val direct = map[host]
-        var result: MutableList<CompiledAbpRule>? = direct?.toMutableList()
+        var merged: MutableList<T>? = null
         var dotIdx = host.indexOf('.')
         while (dotIdx != -1) {
-            val parent = host.substring(dotIdx + 1)
-            val list = map[parent]
+            val list = map[host.substring(dotIdx + 1)]
             if (list != null) {
-                if (result == null) result = mutableListOf()
-                result.addAll(list)
+                if (merged == null) {
+                    merged = ArrayList<T>((direct?.size ?: 0) + list.size)
+                    if (direct != null) merged.addAll(direct)
+                }
+                merged.addAll(list)
             }
             dotIdx = host.indexOf('.', dotIdx + 1)
         }
-        return result ?: emptyList()
-    }
-
-    private fun collectHostStrings(
-        host: String,
-        map: Map<String, List<String>>
-    ): List<String> {
-        if (map.isEmpty()) return emptyList()
-        var result: MutableList<String>? = map[host]?.toMutableList()
-        var dotIdx = host.indexOf('.')
-        while (dotIdx != -1) {
-            val parent = host.substring(dotIdx + 1)
-            map[parent]?.let { list ->
-                val out = result ?: mutableListOf<String>().also { result = it }
-                out.addAll(list)
-            }
-            dotIdx = host.indexOf('.', dotIdx + 1)
-        }
-        return result ?: emptyList()
-    }
-
-    private fun collectHostCosmetics(
-        host: String,
-        map: Map<String, List<CosmeticRule>>
-    ): List<CosmeticRule> {
-        if (map.isEmpty()) return emptyList()
-        var result: MutableList<CosmeticRule>? = map[host]?.toMutableList()
-        var dotIdx = host.indexOf('.')
-        while (dotIdx != -1) {
-            val parent = host.substring(dotIdx + 1)
-            map[parent]?.let { list ->
-                val out = result ?: mutableListOf<CosmeticRule>().also { result = it }
-                out.addAll(list)
-            }
-            dotIdx = host.indexOf('.', dotIdx + 1)
-        }
-        return result ?: emptyList()
-    }
-
-    private fun collectHostProcedural(
-        host: String,
-        map: Map<String, List<ProceduralCosmeticRule>>
-    ): List<ProceduralCosmeticRule> {
-        if (map.isEmpty()) return emptyList()
-        var result: MutableList<ProceduralCosmeticRule>? = map[host]?.toMutableList()
-        var dotIdx = host.indexOf('.')
-        while (dotIdx != -1) {
-            val parent = host.substring(dotIdx + 1)
-            map[parent]?.let { list ->
-                val out = result ?: mutableListOf<ProceduralCosmeticRule>().also { result = it }
-                out.addAll(list)
-            }
-            dotIdx = host.indexOf('.', dotIdx + 1)
-        }
-        return result ?: emptyList()
-    }
-
-    private fun collectHostScriptlets(
-        host: String,
-        map: Map<String, List<ScriptletRule>>
-    ): List<ScriptletRule> {
-        if (map.isEmpty()) return emptyList()
-        var result: MutableList<ScriptletRule>? = map[host]?.toMutableList()
-        var dotIdx = host.indexOf('.')
-        while (dotIdx != -1) {
-            val parent = host.substring(dotIdx + 1)
-            map[parent]?.let { list ->
-                val out = result ?: mutableListOf<ScriptletRule>().also { result = it }
-                out.addAll(list)
-            }
-            dotIdx = host.indexOf('.', dotIdx + 1)
-        }
-        return result ?: emptyList()
+        return merged ?: direct ?: emptyList()
     }
 
     private fun matchesRule(
@@ -913,7 +930,7 @@ class AbpFilterEngine {
         }
 
         if (rule.anchoredHost != null) {
-            if (reqHost != rule.anchoredHost && !reqHost.endsWith(".${rule.anchoredHost}")) {
+            if (!hostMatchesDomain(reqHost, rule.anchoredHost)) {
                 return false
             }
             if (rule.patternMatcher == null) {
@@ -1576,7 +1593,16 @@ class AbpFilterEngine {
 
     private fun isSameSite(hostA: String, hostB: String): Boolean {
         if (hostA == hostB) return true
-        return hostA.endsWith(".$hostB") || hostB.endsWith(".$hostA")
+        return hostMatchesDomain(hostA, hostB) || hostMatchesDomain(hostB, hostA)
+    }
+
+    private fun hostMatchesDomain(host: String, domain: String): Boolean {
+        if (host == domain) return true
+        val domainLen = domain.length
+        val hostLen = host.length
+        if (hostLen <= domainLen || hostLen - domainLen - 1 < 0) return false
+        if (host[hostLen - domainLen - 1] != '.') return false
+        return host.regionMatches(hostLen - domainLen, domain, 0, domainLen, ignoreCase = false)
     }
 
     private fun matchesHostSet(host: String, set: Set<String>): Boolean {
@@ -1615,6 +1641,7 @@ class AbpFilterEngine {
     companion object {
         private const val MAX_LOGS_PER_TAB = 120
         private const val MAX_DECISION_CACHE_SIZE = 4096
+        private const val MAX_HOST_CACHE_SIZE = 512
         private const val MAX_GENERIC_COSMETICS = 500
 
         private val NOISE_TOKENS = hashSetOf(
@@ -1643,26 +1670,70 @@ class AbpFilterEngine {
         )
 
         fun normalizeHost(host: String?): String? {
-            val clean = host?.trim()?.lowercase(Locale.ROOT)?.trimEnd('.')
-            return if (clean.isNullOrBlank()) null else clean
+            if (host == null) return null
+            val trimmed = host.trim()
+            if (trimmed.isEmpty()) return null
+            var end = trimmed.length
+            while (end > 0 && trimmed[end - 1] == '.') end--
+            if (end == 0) return null
+            var hasUpper = false
+            for (i in 0 until end) {
+                val c = trimmed[i]
+                if (c in 'A'..'Z') {
+                    hasUpper = true
+                    break
+                }
+            }
+            val clean = if (end == trimmed.length) trimmed else trimmed.substring(0, end)
+            return if (hasUpper) clean.lowercase(Locale.ROOT) else clean
         }
 
         fun extractHostLower(url: String): String? {
             val schemeIdx = url.indexOf("://")
             if (schemeIdx < 0) return null
             val hostStart = schemeIdx + 3
-            var hostEnd = url.length
+            var authEnd = url.length
             for (i in hostStart until url.length) {
                 val c = url[i]
-                if (c == '/' || c == '?' || c == '#' || c == ':') {
-                    hostEnd = i
+                if (c == '/' || c == '?' || c == '#') {
+                    authEnd = i
                     break
                 }
             }
-            if (hostEnd <= hostStart) return null
-            val rawHost = url.substring(hostStart, hostEnd).lowercase(Locale.ROOT).trimEnd('.')
-            val atIdx = rawHost.lastIndexOf('@')
-            return if (atIdx >= 0) rawHost.substring(atIdx + 1).ifEmpty { null } else rawHost
+            if (authEnd <= hostStart) return null
+            var start = hostStart
+            val atIdx = url.lastIndexOf('@', authEnd - 1)
+            if (atIdx >= start) start = atIdx + 1
+            if (start >= authEnd) return null
+
+            val hostEnd: Int
+            if (url[start] == '[') {
+                val closeIdx = url.indexOf(']', start + 1)
+                if (closeIdx < 0 || closeIdx >= authEnd) return null
+                hostEnd = closeIdx + 1
+            } else {
+                var colonIdx = -1
+                for (i in start until authEnd) {
+                    if (url[i] == ':') {
+                        colonIdx = i
+                        break
+                    }
+                }
+                hostEnd = if (colonIdx >= 0) colonIdx else authEnd
+            }
+            var cleanEnd = hostEnd
+            while (cleanEnd > start && url[cleanEnd - 1] == '.') cleanEnd--
+            if (cleanEnd <= start) return null
+            var hasUpper = false
+            for (i in start until cleanEnd) {
+                val c = url[i]
+                if (c in 'A'..'Z') {
+                    hasUpper = true
+                    break
+                }
+            }
+            val raw = url.substring(start, cleanEnd)
+            return if (hasUpper) raw.lowercase(Locale.ROOT) else raw
         }
 
         // Auth, SSO, CAPTCHA, and payment gateways kept functional automatically

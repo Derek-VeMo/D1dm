@@ -23,7 +23,6 @@ import com.example.engine.browser.AdBlocker
 import com.example.engine.browser.JsBridgeScripts
 import com.example.engine.browser.MediaSniffer
 import com.example.engine.browser.RequestResourceType
-import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -82,10 +81,11 @@ class WebViewPool(
                 object : ServiceWorkerClient() {
                     override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
                         val reqUrl = request.url?.toString() ?: return null
-                        val resType = inferResourceType(request, reqUrl)
+                        val headers = request.requestHeaders
+                        val resType = inferResourceType(request, reqUrl, headers)
                         if (isAdBlockEnabled() && adBlocker.evaluateRequest(reqUrl, null, resType).blocked) {
                             onAdBlocked()
-                            val accept = request.requestHeaders["Accept"]
+                            val accept = headers["Accept"]
                             return adBlocker.emptyBlockedResponse(resType, accept)
                         }
                         return null
@@ -114,7 +114,11 @@ class WebViewPool(
         val lastMainDocumentBase = AtomicReference("")
         val lastCosmeticUrl = AtomicReference("")
         val lastMediaHookUrl = AtomicReference("")
+        val lastProceduralUrl = AtomicReference("")
+        val lastYouTubeHookUrl = AtomicReference("")
+        val lastPasswordHookUrl = AtomicReference("")
         var lastReportedProgress = -1
+        var docStartInjected = false
 
         val userAgent = if (isDesktopMode) DESKTOP_USER_AGENT else MOBILE_USER_AGENT
 
@@ -132,8 +136,8 @@ class WebViewPool(
                 builtInZoomControls = true
                 displayZoomControls = false
                 useWideViewPort = true
-                loadWithOverviewMode = isDesktopMode
-                layoutAlgorithm = WebSettings.LayoutAlgorithm.TEXT_AUTOSIZING
+                loadWithOverviewMode = true
+                layoutAlgorithm = WebSettings.LayoutAlgorithm.NORMAL
                 mediaPlaybackRequiresUserGesture = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 setGeolocationEnabled(false)
@@ -288,13 +292,13 @@ class WebViewPool(
                 WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
             }.getOrDefault(false)
             if (docStartSupported) {
-                runCatching {
+                docStartInjected = runCatching {
                     WebViewCompat.addDocumentStartJavaScript(
                         this,
                         AdBlocker.buildDocumentStartBootstrapJs(),
                         setOf("*")
                     )
-                }
+                }.isSuccess
             }
 
             setDownloadListener(DownloadListener { dlUrl, _, contentDisposition, mimeType, _ ->
@@ -406,7 +410,8 @@ class WebViewPool(
                     }
                     val pageUrl = currentPageUrl.get()
                     val pageHost = currentPageHost.get().ifBlank { null }
-                    val resType = inferResourceType(request, reqUrl)
+                    val headers = request.requestHeaders
+                    val resType = inferResourceType(request, reqUrl, headers)
 
                     // Block subresource ad/tracker requests and ad iframes
                     if (!request.isForMainFrame && isAdBlockEnabled()) {
@@ -419,17 +424,18 @@ class WebViewPool(
                         )
                         if (decision.blocked) {
                             onAdBlocked()
-                            val accept = request.requestHeaders["Accept"]
+                            val accept = headers["Accept"]
                             return adBlocker.emptyBlockedResponse(resType, accept)
                         }
                     }
 
                     // Sniff direct media/stream requests at network layer including extensionless Sec-Fetch-Dest=video/audio CDNs
                     if (request.method.equals("GET", ignoreCase = true)) {
-                        val secDest = request.requestHeaders["Sec-Fetch-Dest"]?.lowercase(Locale.ROOT).orEmpty()
-                        val inferredMimeHint = when (secDest) {
-                            "video" -> "video/mp4"
-                            "audio" -> "audio/mp4"
+                        val secDest = headers["Sec-Fetch-Dest"]
+                        val inferredMimeHint = when {
+                            secDest == null -> null
+                            secDest.equals("video", ignoreCase = true) -> "video/mp4"
+                            secDest.equals("audio", ignoreCase = true) -> "audio/mp4"
                             else -> null
                         }
                         mediaSniffer.inspectRequestUrl(
@@ -453,10 +459,12 @@ class WebViewPool(
                     currentPageTitle.set(view?.title.orEmpty())
                     lastCosmeticUrl.set("")
                     lastMediaHookUrl.set("")
+                    lastProceduralUrl.set("")
+                    lastYouTubeHookUrl.set("")
+                    lastPasswordHookUrl.set("")
                     lastReportedProgress = 10
-                    view?.evaluateJavascript(JsBridgeScripts.STEALTH_JS, null)
-                    if (desktopModeByTab[tabId] != true) {
-                        view?.evaluateJavascript(JsBridgeScripts.MOBILE_LAYOUT_GUARD_JS, null)
+                    if (!docStartInjected) {
+                        view?.evaluateJavascript(JsBridgeScripts.STEALTH_JS, null)
                     }
                     if (!adBlocker.isDomainPaused(host, tabId, isIncognito)) {
                         if (isAdBlockEnabled()) {
@@ -465,21 +473,24 @@ class WebViewPool(
                             if (cspScript.isNotBlank()) {
                                 view?.evaluateJavascript(cspScript, null)
                             }
-                            val cosmeticCss = adBlocker.getCosmeticCssForHost(host, tabId, isIncognito)
-                            val cssScript = AdBlocker.buildCosmeticCssInjectionJs(cosmeticCss)
-                            if (cssScript.isNotBlank()) {
-                                view?.evaluateJavascript(cssScript, null)
-                            }
-                            if (!docStartSupported) {
+                            if (!docStartInjected) {
+                                val cosmeticCss = adBlocker.getCosmeticCssForHost(host, tabId, isIncognito)
+                                val cssScript = AdBlocker.buildCosmeticCssInjectionJs(cosmeticCss)
+                                if (cssScript.isNotBlank()) {
+                                    view?.evaluateJavascript(cssScript, null)
+                                }
                                 val scriptlets = adBlocker.getScriptletJsForHost(host, tabId, isIncognito)
                                 if (scriptlets.isNotBlank()) {
                                     view?.evaluateJavascript(scriptlets, null)
                                 }
                             }
                         }
-                        val cosmetic = AdBlocker.buildCosmeticScript(isAdBlockEnabled(), isPopupBlockEnabled())
-                        if (cosmetic.isNotBlank()) {
-                            view?.evaluateJavascript(cosmetic, null)
+                        if (!docStartInjected) {
+                            val cosmetic = AdBlocker.buildCosmeticScript(isAdBlockEnabled(), isPopupBlockEnabled())
+                            if (cosmetic.isNotBlank()) {
+                                view?.evaluateJavascript(cosmetic, null)
+                                lastCosmeticUrl.set(currentUrl)
+                            }
                         }
                     }
                     onPageState(
@@ -500,28 +511,39 @@ class WebViewPool(
                     val host = AdBlocker.extractHostLower(currentUrl).orEmpty()
                     currentPageHost.set(host)
                     currentPageTitle.set(view?.title.orEmpty())
-                    lastCosmeticUrl.set(currentUrl)
                     lastReportedProgress = 100
-                    if (desktopModeByTab[tabId] != true) {
-                        view?.evaluateJavascript(JsBridgeScripts.MOBILE_LAYOUT_GUARD_JS, null)
-                    }
-                    if (!adBlocker.isDomainPaused(host, tabId, isIncognito)) {
-                        if (isAdBlockEnabled() && !docStartSupported) {
-                            val procJs = adBlocker.getProceduralCosmeticJsForHost(host, tabId, isIncognito)
-                            if (procJs.isNotBlank()) {
-                                view?.evaluateJavascript(procJs, null)
+                    if (!docStartInjected) {
+                        if (!adBlocker.isDomainPaused(host, tabId, isIncognito)) {
+                            if (isAdBlockEnabled() && lastProceduralUrl.get() != currentUrl) {
+                                lastProceduralUrl.set(currentUrl)
+                                val procJs = adBlocker.getProceduralCosmeticJsForHost(host, tabId, isIncognito)
+                                if (procJs.isNotBlank()) {
+                                    view?.evaluateJavascript(procJs, null)
+                                }
+                            }
+                            if (lastCosmeticUrl.get() != currentUrl) {
+                                val cosmetic = AdBlocker.buildCosmeticScript(isAdBlockEnabled(), isPopupBlockEnabled())
+                                if (cosmetic.isNotBlank()) {
+                                    view?.evaluateJavascript(cosmetic, null)
+                                    lastCosmeticUrl.set(currentUrl)
+                                }
                             }
                         }
-                        val cosmetic = AdBlocker.buildCosmeticScript(isAdBlockEnabled(), isPopupBlockEnabled())
-                        if (cosmetic.isNotBlank()) {
-                            view?.evaluateJavascript(cosmetic, null)
+                        if (lastMediaHookUrl.get() != currentUrl) {
+                            lastMediaHookUrl.set(currentUrl)
+                            view?.evaluateJavascript(JsBridgeScripts.MEDIA_DETECTOR_JS, null)
                         }
                     }
-                    view?.evaluateJavascript(JsBridgeScripts.MEDIA_DETECTOR_JS, null)
-                    if (host.contains("youtube.com") || host.contains("youtu.be")) {
+                    if ((host.contains("youtube.com") || host.contains("youtu.be")) &&
+                        lastYouTubeHookUrl.get() != currentUrl
+                    ) {
+                        lastYouTubeHookUrl.set(currentUrl)
                         view?.evaluateJavascript(JsBridgeScripts.YOUTUBE_SPA_HOOK_JS, null)
                     }
-                    view?.evaluateJavascript(JsBridgeScripts.PASSWORD_AUTOFILL_JS, null)
+                    if (lastPasswordHookUrl.get() != currentUrl) {
+                        lastPasswordHookUrl.set(currentUrl)
+                        view?.evaluateJavascript(JsBridgeScripts.PASSWORD_AUTOFILL_JS, null)
+                    }
                     onPageState(
                         tabId,
                         currentUrl,
@@ -545,13 +567,16 @@ class WebViewPool(
                     currentPageUrl.set(currentUrl)
                     val host = AdBlocker.extractHostLower(currentUrl).orEmpty()
                     currentPageHost.set(host)
-                    if (desktopModeByTab[tabId] != true) {
-                        view?.evaluateJavascript(JsBridgeScripts.MOBILE_LAYOUT_GUARD_JS, null)
-                    }
-                    if (host.contains("youtube.com") || host.contains("youtu.be")) {
+                    if ((host.contains("youtube.com") || host.contains("youtu.be")) &&
+                        lastYouTubeHookUrl.get() != currentUrl
+                    ) {
+                        lastYouTubeHookUrl.set(currentUrl)
                         view?.evaluateJavascript(JsBridgeScripts.YOUTUBE_SPA_HOOK_JS, null)
                     }
-                    view?.evaluateJavascript(JsBridgeScripts.PASSWORD_AUTOFILL_JS, null)
+                    if (lastPasswordHookUrl.get() != currentUrl) {
+                        lastPasswordHookUrl.set(currentUrl)
+                        view?.evaluateJavascript(JsBridgeScripts.PASSWORD_AUTOFILL_JS, null)
+                    }
                     onPageState(
                         tabId,
                         currentUrl,
@@ -577,19 +602,24 @@ class WebViewPool(
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     val currentUrl = view?.url ?: return
                     val host = AdBlocker.extractHostLower(currentUrl).orEmpty()
-                    if (newProgress >= 5 && lastCosmeticUrl.get() != currentUrl) {
-                        lastCosmeticUrl.set(currentUrl)
+                    if (newProgress >= 5 && !docStartInjected && lastCosmeticUrl.get() != currentUrl) {
                         if (!adBlocker.isDomainPaused(host, tabId, isIncognito)) {
                             val cosmetic = AdBlocker.buildCosmeticScript(isAdBlockEnabled(), isPopupBlockEnabled())
                             if (cosmetic.isNotBlank()) {
+                                lastCosmeticUrl.set(currentUrl)
                                 view.evaluateJavascript(cosmetic, null)
                             }
                         }
                     }
-                    if (newProgress >= 25 && lastMediaHookUrl.get() != currentUrl) {
-                        lastMediaHookUrl.set(currentUrl)
-                        view.evaluateJavascript(JsBridgeScripts.MEDIA_DETECTOR_JS, null)
-                        if (host.contains("youtube.com") || host.contains("youtu.be")) {
+                    if (newProgress >= 25) {
+                        if (!docStartInjected && lastMediaHookUrl.get() != currentUrl) {
+                            lastMediaHookUrl.set(currentUrl)
+                            view.evaluateJavascript(JsBridgeScripts.MEDIA_DETECTOR_JS, null)
+                        }
+                        if ((host.contains("youtube.com") || host.contains("youtu.be")) &&
+                            lastYouTubeHookUrl.get() != currentUrl
+                        ) {
+                            lastYouTubeHookUrl.set(currentUrl)
                             view.evaluateJavascript(JsBridgeScripts.YOUTUBE_SPA_HOOK_JS, null)
                         }
                     }
@@ -727,13 +757,7 @@ class WebViewPool(
         desktopModeByTab[tabId] = isDesktopMode
         val wv = views[tabId] ?: return
         wv.settings.userAgentString = if (isDesktopMode) DESKTOP_USER_AGENT else MOBILE_USER_AGENT
-        wv.settings.loadWithOverviewMode = isDesktopMode
-        wv.scrollTo(0, wv.scrollY)
-        if (isDesktopMode) {
-            wv.evaluateJavascript(JsBridgeScripts.REMOVE_MOBILE_LAYOUT_GUARD_JS, null)
-        } else {
-            wv.evaluateJavascript(JsBridgeScripts.MOBILE_LAYOUT_GUARD_JS, null)
-        }
+        wv.settings.loadWithOverviewMode = true
         if (reloadIfLoaded) {
             wv.reload()
         }
@@ -858,26 +882,69 @@ class WebViewPool(
         }
     }
 
-    private fun inferResourceType(request: WebResourceRequest, url: String): RequestResourceType {
+    private fun inferResourceType(
+        request: WebResourceRequest,
+        url: String,
+        headers: Map<String, String> = request.requestHeaders
+    ): RequestResourceType {
         if (request.isForMainFrame) return RequestResourceType.DOCUMENT
-        val dest = request.requestHeaders["Sec-Fetch-Dest"]?.lowercase(Locale.ROOT).orEmpty()
-        when (dest) {
-            "script" -> return RequestResourceType.SCRIPT
-            "iframe", "frame" -> return RequestResourceType.SUBDOCUMENT
-            "image" -> return RequestResourceType.IMAGE
-            "style" -> return RequestResourceType.STYLESHEET
-            "video", "audio" -> return RequestResourceType.MEDIA
-            "empty" -> return RequestResourceType.XHR
+        val dest = headers["Sec-Fetch-Dest"]
+        if (dest != null) {
+            when {
+                dest.equals("script", ignoreCase = true) -> return RequestResourceType.SCRIPT
+                dest.equals("iframe", ignoreCase = true) ||
+                    dest.equals("frame", ignoreCase = true) -> return RequestResourceType.SUBDOCUMENT
+                dest.equals("image", ignoreCase = true) -> return RequestResourceType.IMAGE
+                dest.equals("style", ignoreCase = true) -> return RequestResourceType.STYLESHEET
+                dest.equals("video", ignoreCase = true) ||
+                    dest.equals("audio", ignoreCase = true) -> return RequestResourceType.MEDIA
+                dest.equals("empty", ignoreCase = true) -> return RequestResourceType.XHR
+            }
         }
-        val clean = url.substringBefore('?').substringBefore('#').lowercase(Locale.ROOT)
+        val pathEnd = urlPathEnd(url)
+        val schemeSep = url.indexOf("://")
+        val pathStart = if (schemeSep >= 0) {
+            val slash = url.indexOf('/', schemeSep + 3)
+            if (slash in 0 until pathEnd) slash else -1
+        } else {
+            0
+        }
+        if (pathStart >= 0) {
+            return when {
+                hasPathSuffix(url, pathEnd, pathStart, ".js") ||
+                    hasPathSuffix(url, pathEnd, pathStart, ".mjs") -> RequestResourceType.SCRIPT
+                hasPathSuffix(url, pathEnd, pathStart, ".css") -> RequestResourceType.STYLESHEET
+                hasPathSuffix(url, pathEnd, pathStart, ".png") ||
+                    hasPathSuffix(url, pathEnd, pathStart, ".jpg") ||
+                    hasPathSuffix(url, pathEnd, pathStart, ".jpeg") ||
+                    hasPathSuffix(url, pathEnd, pathStart, ".gif") ||
+                    hasPathSuffix(url, pathEnd, pathStart, ".webp") ||
+                    hasPathSuffix(url, pathEnd, pathStart, ".svg") -> RequestResourceType.IMAGE
+                hasPathSuffix(url, pathEnd, pathStart, ".mp4") ||
+                    hasPathSuffix(url, pathEnd, pathStart, ".m3u8") ||
+                    hasPathSuffix(url, pathEnd, pathStart, ".mpd") ||
+                    hasPathSuffix(url, pathEnd, pathStart, ".webm") -> RequestResourceType.MEDIA
+                headers.containsKey("X-Requested-With") -> RequestResourceType.XHR
+                else -> RequestResourceType.OTHER
+            }
+        }
+        return if (headers.containsKey("X-Requested-With")) RequestResourceType.XHR else RequestResourceType.OTHER
+    }
+
+    private fun urlPathEnd(url: String): Int {
+        val queryIdx = url.indexOf('?')
+        val hashIdx = url.indexOf('#')
         return when {
-            clean.endsWith(".js") || clean.endsWith(".mjs") -> RequestResourceType.SCRIPT
-            clean.endsWith(".css") -> RequestResourceType.STYLESHEET
-            clean.endsWith(".png") || clean.endsWith(".jpg") || clean.endsWith(".jpeg") || clean.endsWith(".gif") || clean.endsWith(".webp") || clean.endsWith(".svg") -> RequestResourceType.IMAGE
-            clean.endsWith(".mp4") || clean.endsWith(".m3u8") || clean.endsWith(".mpd") || clean.endsWith(".webm") -> RequestResourceType.MEDIA
-            request.requestHeaders["X-Requested-With"] != null -> RequestResourceType.XHR
-            else -> RequestResourceType.OTHER
+            queryIdx < 0 -> if (hashIdx < 0) url.length else hashIdx
+            hashIdx < 0 -> queryIdx
+            else -> minOf(queryIdx, hashIdx)
         }
+    }
+
+    private fun hasPathSuffix(url: String, pathEnd: Int, pathStart: Int, suffix: String): Boolean {
+        val start = pathEnd - suffix.length
+        return start > pathStart &&
+            url.regionMatches(start, suffix, 0, suffix.length, ignoreCase = true)
     }
 
     companion object {

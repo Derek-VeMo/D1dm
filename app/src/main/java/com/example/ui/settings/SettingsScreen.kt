@@ -51,6 +51,7 @@ import androidx.compose.material3.Surface
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.domain.model.AppUpdateState
+import com.example.domain.model.BlockingStrengthMode
 import com.example.domain.model.SearchEngineOption
 import com.example.domain.model.ThemeMode
 import com.example.ui.components.Formatters
@@ -373,6 +374,37 @@ fun SettingsScreen(
                         onCheckedChange = viewModel::setBlockPopups,
                         modifier = Modifier.testTag("settings_popups_switch")
                     )
+                }
+                HorizontalDivider()
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Intensidad de bloqueo", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        text = settings.blockingStrength.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        BlockingStrengthMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = settings.blockingStrength == mode,
+                                onClick = { viewModel.setBlockingStrength(mode) },
+                                label = { Text(mode.displayName) },
+                                modifier = Modifier.testTag("blocking_strength_chip_${mode.id}")
+                            )
+                        }
+                    }
+                    if (settings.blockingStrength != BlockingStrengthMode.EASY) {
+                        Text(
+                            text = "El modo ${settings.blockingStrength.displayName} bloquea contenido de terceros más allá de las listas. " +
+                                "Si una web deja de funcionar, vuelve a Fácil o desactiva el bloqueo para ese sitio.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
                 }
                 HorizontalDivider()
 

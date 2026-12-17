@@ -9,6 +9,7 @@ import com.example.data.repository.SettingsRepository
 import com.example.domain.model.AppSettings
 import com.example.domain.model.AppUpdateInfo
 import com.example.domain.model.AppUpdateState
+import com.example.domain.model.BlockingStrengthMode
 import com.example.domain.model.SearchEngineOption
 import com.example.domain.model.ThemeMode
 import com.example.engine.browser.AdBlocker
@@ -105,6 +106,12 @@ class SettingsViewModel(
 
     fun setBlockPopups(enabled: Boolean) {
         viewModelScope.launch { settingsRepository.setBlockPopups(enabled) }
+    }
+
+    fun setBlockingStrength(mode: BlockingStrengthMode) {
+        // Apply to the shared engine immediately, then persist.
+        adBlocker?.abpEngine?.blockingStrength = mode
+        viewModelScope.launch { settingsRepository.setBlockingStrength(mode) }
     }
 
     fun setThemeMode(mode: ThemeMode) {

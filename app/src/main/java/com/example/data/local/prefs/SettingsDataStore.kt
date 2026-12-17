@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.domain.model.AppSettings
+import com.example.domain.model.BlockingStrengthMode
 import com.example.domain.model.SearchEngineOption
 import com.example.domain.model.ThemeMode
 import kotlinx.coroutines.flow.Flow
@@ -28,6 +29,7 @@ class SettingsDataStore(private val context: Context) {
         val WIFI_ONLY_DEFAULT = booleanPreferencesKey("wifi_only_default")
         val ADBLOCK_ENABLED = booleanPreferencesKey("adblock_enabled")
         val BLOCK_POPUPS = booleanPreferencesKey("block_popups")
+        val BLOCKING_STRENGTH = stringPreferencesKey("blocking_strength")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val GITHUB_TOKEN = stringPreferencesKey("github_token")
         val CUSTOM_ADBLOCK_RULES = stringPreferencesKey("custom_adblock_rules")
@@ -42,6 +44,7 @@ class SettingsDataStore(private val context: Context) {
             wifiOnlyDefault = prefs[Keys.WIFI_ONLY_DEFAULT] ?: false,
             adBlockEnabled = prefs[Keys.ADBLOCK_ENABLED] ?: true,
             blockPopups = prefs[Keys.BLOCK_POPUPS] ?: true,
+            blockingStrength = BlockingStrengthMode.fromId(prefs[Keys.BLOCKING_STRENGTH]),
             themeMode = ThemeMode.fromId(prefs[Keys.THEME_MODE]),
             githubToken = prefs[Keys.GITHUB_TOKEN].orEmpty(),
             customAdBlockRules = prefs[Keys.CUSTOM_ADBLOCK_RULES].orEmpty()
@@ -74,6 +77,10 @@ class SettingsDataStore(private val context: Context) {
 
     suspend fun setBlockPopups(enabled: Boolean) {
         context.settingsDataStore.edit { it[Keys.BLOCK_POPUPS] = enabled }
+    }
+
+    suspend fun setBlockingStrength(mode: BlockingStrengthMode) {
+        context.settingsDataStore.edit { it[Keys.BLOCKING_STRENGTH] = mode.id }
     }
 
     suspend fun setThemeMode(mode: ThemeMode) {

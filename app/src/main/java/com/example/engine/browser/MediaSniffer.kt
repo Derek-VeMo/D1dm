@@ -118,6 +118,39 @@ class MediaSniffer(
             clean.endsWith("manifest.mpd")
     }
 
+    private fun findPathEnd(url: String): Int {
+        for (i in 0 until url.length) {
+            val c = url[i]
+            if (c == '?' || c == '#') return i
+        }
+        return url.length
+    }
+
+    private fun extractPathExtension(url: String, pathEnd: Int): String {
+        var lastDot = -1
+        for (i in pathEnd - 1 downTo 0) {
+            val c = url[i]
+            if (c == '/') break
+            if (c == '.') {
+                lastDot = i
+                break
+            }
+        }
+        if (lastDot < 0 || lastDot >= pathEnd - 1) return ""
+        return url.substring(lastDot + 1, pathEnd)
+    }
+
+    private fun isExtensionInSet(ext: String, set: Set<String>): Boolean {
+        if (ext.isEmpty()) return false
+        val len = ext.length
+        for (item in set) {
+            if (item.length == len && item.regionMatches(0, ext, 0, len, ignoreCase = true)) {
+                return true
+            }
+        }
+        return false
+    }
+
     fun clearTab(tabId: String) {
         _candidatesByTab.update { it - tabId }
     }
@@ -170,10 +203,10 @@ class MediaSniffer(
             return null
         }
 
-        val lowerUrl = url.lowercase(Locale.ROOT)
-        val cleanPath = lowerUrl.substringBefore('?').substringBefore('#')
-        val ext = cleanPath.substringAfterLast('.', "")
-        if (ext in ignoredSegmentExtensions) return null
+        // Cheap rejection before allocating a lowercased copy of potentially long URLs
+        val pathEnd = findPathEnd(url)
+        val rawExt = extractPathExtension(url, pathEnd)
+        if (isExtensionInSet(rawExt, ignoredSegmentExtensions)) return null
 
         val lowerMime = mimeHint?.lowercase(Locale.ROOT).orEmpty()
         if (lowerMime.contains("image/") ||
@@ -183,15 +216,21 @@ class MediaSniffer(
             return null
         }
 
-        val isMediaExt = ext in mediaExtensions
+        val isMediaExt = isExtensionInSet(rawExt, mediaExtensions)
         val isMediaMime = lowerMime.startsWith("video/") ||
             lowerMime.startsWith("audio/") ||
             lowerMime.contains("mpegurl") ||
             lowerMime.contains("dash+xml")
-        val hasManifestHint = lowerUrl.contains(".m3u8") || lowerUrl.contains(".mpd")
 
-        if (!isMediaExt && !isMediaMime && !hasManifestHint) return null
+        if (!isMediaExt && !isMediaMime &&
+            !url.contains(".m3u8", ignoreCase = true) &&
+            !url.contains(".mpd", ignoreCase = true)
+        ) {
+            return null
+        }
 
+        val lowerUrl = url.lowercase(Locale.ROOT)
+        val ext = if (rawExt.isEmpty()) "" else rawExt.lowercase(Locale.ROOT)
         val format = FileTypeClassifier.detectStreamFormat(url, mimeHint)
 
         if (!adAlreadyChecked) {
@@ -408,6 +447,8 @@ object JsBridgeScripts {
 
     val MEDIA_DETECTOR_JS = """
         (function() {
+            if (window.__d1dmHooked) return;
+            window.__d1dmHooked = true;
             function hasGifToken(cls) {
                 if (!cls || typeof cls !== 'string') return false;
                 var c = cls.toLowerCase();
@@ -527,58 +568,60 @@ object JsBridgeScripts {
                 scanDoc(document);
             }
 
-            if (!window.__d1dmHooked) {
-                window.__d1dmHooked = true;
-                attachDocListeners(document);
+            attachDocListeners(document);
 
-                var origFetch = window.fetch;
-                if (origFetch) {
-                    window.fetch = function() {
-                        var reqArg = arguments[0];
-                        var url = (reqArg && typeof reqArg === 'object' && reqArg.url) ? reqArg.url : reqArg;
-                        if (typeof url === 'string' && url.indexOf('.') !== -1 && mediaRe.test(url)) {
-                            reportUrl(url, '', false);
-                        }
-                        return origFetch.apply(this, arguments).then(function(resp) {
-                            try {
-                                if (resp && resp.headers && typeof resp.headers.get === 'function') {
-                                    var ct = resp.headers.get('content-type') || '';
-                                    var finalUrl = resp.url || url || '';
-                                    if (finalUrl && isMediaContentType(ct)) {
-                                        reportUrl(finalUrl, ct.split(';')[0].trim(), false);
-                                    }
-                                }
-                            } catch (e) {}
-                            return resp;
-                        });
-                    };
-                }
-
-                var origOpen = XMLHttpRequest.prototype.open;
-                XMLHttpRequest.prototype.open = function(method, url) {
-                    if (typeof url === 'string') {
-                        this.__d1dmMediaUrl = url;
-                        if (url.indexOf('.') !== -1 && mediaRe.test(url)) {
-                            reportUrl(url, '', false);
-                        }
+            var origFetch = window.fetch;
+            if (origFetch) {
+                window.fetch = function() {
+                    var reqArg = arguments[0];
+                    var url = (reqArg && typeof reqArg === 'object' && reqArg.url) ? reqArg.url : reqArg;
+                    if (typeof url === 'string' && url.indexOf('.') !== -1 && mediaRe.test(url)) {
+                        reportUrl(url, '', false);
                     }
-                    if (!this.__d1dmMediaObs) {
-                        this.__d1dmMediaObs = true;
-                        this.addEventListener('loadend', function() {
-                            try {
-                                var ct = (this.getResponseHeader && this.getResponseHeader('content-type')) || '';
-                                var finalUrl = this.responseURL || this.__d1dmMediaUrl || '';
-                                if (finalUrl && (isMediaContentType(ct) || (finalUrl.indexOf('.') !== -1 && mediaRe.test(finalUrl)))) {
-                                    reportUrl(finalUrl, ct ? ct.split(';')[0].trim() : '', false);
+                    return origFetch.apply(this, arguments).then(function(resp) {
+                        try {
+                            if (resp && resp.headers && typeof resp.headers.get === 'function') {
+                                var ct = resp.headers.get('content-type') || '';
+                                var finalUrl = resp.url || url || '';
+                                if (finalUrl && isMediaContentType(ct)) {
+                                    reportUrl(finalUrl, ct.split(';')[0].trim(), false);
                                 }
-                            } catch (e) {}
-                        });
-                    }
-                    return origOpen.apply(this, arguments);
+                            }
+                        } catch (e) {}
+                        return resp;
+                    });
                 };
+            }
 
-                if (window.MutationObserver) {
-                    var scanTimer = null;
+            var origOpen = XMLHttpRequest.prototype.open;
+            XMLHttpRequest.prototype.open = function(method, url) {
+                if (typeof url === 'string') {
+                    this.__d1dmMediaUrl = url;
+                    if (url.indexOf('.') !== -1 && mediaRe.test(url)) {
+                        reportUrl(url, '', false);
+                    }
+                }
+                if (!this.__d1dmMediaObs) {
+                    this.__d1dmMediaObs = true;
+                    this.addEventListener('loadend', function() {
+                        try {
+                            var ct = (this.getResponseHeader && this.getResponseHeader('content-type')) || '';
+                            var finalUrl = this.responseURL || this.__d1dmMediaUrl || '';
+                            if (finalUrl && (isMediaContentType(ct) || (finalUrl.indexOf('.') !== -1 && mediaRe.test(finalUrl)))) {
+                                reportUrl(finalUrl, ct ? ct.split(';')[0].trim() : '', false);
+                            }
+                        } catch (e) {}
+                    });
+                }
+                return origOpen.apply(this, arguments);
+            };
+
+            var scanTimer = null;
+            function attachObserver() {
+                try {
+                    if (window.__d1dmMediaObserver || !window.MutationObserver) return;
+                    var rootNode = document.documentElement || document.body;
+                    if (!rootNode) return;
                     var obs = new MutationObserver(function() {
                         if (scanTimer) return;
                         scanTimer = setTimeout(function() {
@@ -586,16 +629,25 @@ object JsBridgeScripts {
                             scanDom();
                         }, 450);
                     });
-                    var rootNode = document.documentElement || document.body;
-                    if (rootNode) {
-                        obs.observe(rootNode, { childList: true, subtree: true });
-                    }
-                }
-                setTimeout(scanDom, 1500);
-                setTimeout(scanDom, 3500);
+                    obs.observe(rootNode, { childList: true, subtree: true });
+                    window.__d1dmMediaObserver = obs;
+                } catch (e) {}
             }
-
+            function onReadyAttach() {
+                attachObserver();
+                scanDom();
+            }
+            attachObserver();
+            if (!window.__d1dmMediaObserver) {
+                if (document.readyState === 'loading') {
+                    document.addEventListener('DOMContentLoaded', onReadyAttach, { once: true });
+                } else {
+                    setTimeout(onReadyAttach, 120);
+                }
+            }
             scanDom();
+            setTimeout(scanDom, 1500);
+            setTimeout(scanDom, 3500);
         })();
     """.trimIndent()
 
@@ -891,14 +943,24 @@ object JsBridgeScripts {
 
     val STEALTH_JS = """
         (function() {
+            if (window.__d1dmStealthApplied) return;
+            window.__d1dmStealthApplied = true;
             try {
-                Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-                Object.defineProperty(navigator, 'languages', { get: () => ['es-ES', 'es', 'en-US', 'en'] });
-                Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
+                Object.defineProperty(navigator, 'webdriver', { get: function() { return undefined; }, configurable: true });
+            } catch (e) {}
+            try {
+                Object.defineProperty(navigator, 'languages', { get: function() { return ['es-ES', 'es', 'en-US', 'en']; }, configurable: true });
+            } catch (e) {}
+            try {
+                Object.defineProperty(navigator, 'plugins', { get: function() { return [1, 2, 3, 4, 5]; }, configurable: true });
+            } catch (e) {}
+            try {
                 if (!window.chrome) {
                     window.chrome = { runtime: {} };
                 }
-                if (window.MediaSource && typeof window.MediaSource.isTypeSupported === 'function' && !window.__d1dmCodecGuard) {
+            } catch (e) {}
+            if (window.MediaSource && typeof window.MediaSource.isTypeSupported === 'function' && !window.__d1dmCodecGuard) {
+                try {
                     window.__d1dmCodecGuard = true;
                     var origIsSupported = window.MediaSource.isTypeSupported.bind(window.MediaSource);
                     window.MediaSource.isTypeSupported = function(mime) {
@@ -910,123 +972,15 @@ object JsBridgeScripts {
                         }
                         return origIsSupported(mime);
                     };
-                }
-            } catch (e) {}
+                } catch (e) {}
+            }
         })();
     """.trimIndent()
 
+    // Kept as a safe no-op: mutating layout/viewport/scroll from JS caused page rendering glitches.
     val MOBILE_LAYOUT_GUARD_JS = """
         (function() {
-            try {
-                if (!document.getElementById('__d1dm_mobile_fit')) {
-                    var st = document.createElement('style');
-                    st.id = '__d1dm_mobile_fit';
-                    st.textContent =
-                        'html { max-width: 100% !important; min-width: 0 !important; overflow-x: hidden !important; overflow-x: clip !important; overscroll-behavior-x: contain !important; }' +
-                        'body { max-width: 100% !important; min-width: 0 !important; overflow-x: hidden !important; overflow-x: clip !important; box-sizing: border-box !important; }';
-                    var hostNode = document.head || document.documentElement;
-                    if (hostNode) hostNode.appendChild(st);
-                }
-
-                function fixViewportMeta() {
-                    var metas = document.querySelectorAll('meta[name="viewport" i]');
-                    for (var i = 0; i < metas.length; i++) {
-                        var content = metas[i].getAttribute('content') || '';
-                        var widthMatch = content.match(/width\s*=\s*(\d+)/i);
-                        if (widthMatch && parseInt(widthMatch[1], 10) > 500) {
-                            metas[i].setAttribute('content', 'width=device-width, initial-scale=1');
-                        }
-                    }
-                }
-
-                function isUnzoomed() {
-                    return !window.visualViewport || window.visualViewport.scale <= 1.02;
-                }
-
-                function snapHorizontalDrift() {
-                    if (!isUnzoomed()) return;
-                    if (window.scrollX !== 0 || (document.documentElement && document.documentElement.scrollLeft !== 0) || (document.body && document.body.scrollLeft !== 0)) {
-                        window.scrollTo(0, window.scrollY);
-                        if (document.documentElement) document.documentElement.scrollLeft = 0;
-                        if (document.body) document.body.scrollLeft = 0;
-                    }
-                }
-
-                function hasScrollableOrClippedAncestor(el) {
-                    var p = el.parentElement;
-                    while (p && p !== document.body && p !== document.documentElement) {
-                        var pcs = window.getComputedStyle(p);
-                        var ox = pcs ? pcs.overflowX : '';
-                        if (ox === 'auto' || ox === 'scroll' || ox === 'hidden' || ox === 'clip') return true;
-                        p = p.parentElement;
-                    }
-                    return false;
-                }
-
-                function clampOverflowingNodes() {
-                    if (!isUnzoomed()) return;
-                    fixViewportMeta();
-                    snapHorizontalDrift();
-                    var vw = document.documentElement ? document.documentElement.clientWidth : window.innerWidth;
-                    if (!vw || !document.documentElement) return;
-                    if (document.documentElement.scrollWidth <= vw + 2) return;
-
-                    var candidates = document.querySelectorAll('body > *, main, section, article, header, footer, nav, form, table, pre, iframe, div');
-                    var clamped = 0;
-                    for (var i = 0; i < candidates.length && i < 160 && clamped < 24; i++) {
-                        var el = candidates[i];
-                        if (!el || el.__d1dmFitDone) continue;
-                        var tag = el.tagName;
-                        if (tag === 'CANVAS' || tag === 'SVG' || tag === 'VIDEO' || tag === 'AUDIO') continue;
-                        var r = el.getBoundingClientRect();
-                        if (r.width <= vw + 2 && r.right <= vw + 2 && r.left >= -2) continue;
-                        if (hasScrollableOrClippedAncestor(el)) continue;
-
-                        var cs = window.getComputedStyle(el);
-                        if (!cs || cs.overflowX === 'auto' || cs.overflowX === 'scroll') continue;
-
-                        el.__d1dmFitDone = true;
-                        clamped++;
-                        if (tag === 'TABLE' || tag === 'PRE') {
-                            el.style.setProperty('display', 'block', 'important');
-                            el.style.setProperty('max-width', '100%', 'important');
-                            el.style.setProperty('overflow-x', 'auto', 'important');
-                            el.style.setProperty('box-sizing', 'border-box', 'important');
-                        } else {
-                            el.style.setProperty('max-width', '100%', 'important');
-                            el.style.setProperty('box-sizing', 'border-box', 'important');
-                            if (el.getBoundingClientRect().width > vw + 2) {
-                                el.style.setProperty('overflow-x', 'clip', 'important');
-                            }
-                        }
-                    }
-                    snapHorizontalDrift();
-                }
-
-                window.__d1dmClampMobileLayout = clampOverflowingNodes;
-
-                if (window.__d1dmMobileGuardInit) {
-                    return;
-                }
-                window.__d1dmMobileGuardInit = true;
-                var rafPending = false;
-                var scheduleSnap = function() {
-                    if (rafPending) return;
-                    rafPending = true;
-                    requestAnimationFrame(function() {
-                        rafPending = false;
-                        snapHorizontalDrift();
-                    });
-                };
-                window.addEventListener('scroll', scheduleSnap, { passive: true });
-                window.addEventListener('resize', function() {
-                    setTimeout(clampOverflowingNodes, 80);
-                }, { passive: true });
-                document.addEventListener('DOMContentLoaded', clampOverflowingNodes);
-
-                clampOverflowingNodes();
-                setTimeout(clampOverflowingNodes, 550);
-            } catch (e) {}
+            window.__d1dmClampMobileLayout = function() {};
         })();
     """.trimIndent()
 

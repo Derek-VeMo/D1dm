@@ -1,5 +1,6 @@
 package com.example.engine.media
 
+import com.example.domain.model.BlockingStrengthMode
 import com.example.engine.browser.AdBlocker
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -711,6 +712,215 @@ class StreamAndBrowserEngineTest {
         assertEquals("a1", com.example.ui.browser.BrowserViewModel.selectNextTabAfterClose(remainingAfterCloseA, 1).id)
         val remainingAfterCloseT2 = tabs.filterNot { it.id == "t2" }
         assertEquals("t0", com.example.ui.browser.BrowserViewModel.selectNextTabAfterClose(remainingAfterCloseT2, tabs.lastIndex).id)
+    }
+
+    @Test
+    fun `browser url resolver handles local hosts ipv6 ports youtube rewrite and search encoding`() {
+        val template = "https://duckduckgo.com/?q=%s"
+        fun resolve(input: String) =
+            com.example.ui.browser.BrowserViewModel.resolveUserInputToUrl(input, template)
+
+        assertEquals("https://m.youtube.com/watch?v=abc", resolve("www.youtube.com/watch?v=abc"))
+        assertEquals("https://m.youtube.com/watch?v=abc", resolve("youtube.com/watch?v=abc"))
+        assertEquals("http://m.youtube.com/watch?v=abc", resolve("http://www.youtube.com/watch?v=abc"))
+        assertEquals("https://music.youtube.com/watch?v=abc", resolve("https://music.youtube.com/watch?v=abc"))
+        assertEquals("https://m.youtube.com", resolve("youtu.be"))
+
+        assertEquals("http://localhost:8080/test", resolve("localhost:8080/test"))
+        assertEquals("http://127.0.0.1:3000/api?x=1", resolve("127.0.0.1:3000/api?x=1"))
+        assertEquals("http://[::1]:8080/x", resolve("[::1]:8080/x"))
+        assertEquals("https://example.com/path?x=1#frag", resolve("example.com/path?x=1#frag"))
+        assertEquals("https://example.com:8443/x", resolve("example.com:8443/x"))
+        assertEquals("about:blank", resolve("about:blank"))
+
+        assertEquals("https://duckduckgo.com/?q=hola%20mundo", resolve("hola mundo"))
+        assertEquals("https://duckduckgo.com/?q=user%40example.com", resolve("user@example.com"))
+        assertEquals("https://duckduckgo.com/?q=3.14", resolve("3.14"))
+        assertEquals("https://duckduckgo.com/?q=999.999.999.999", resolve("999.999.999.999"))
+        assertEquals("https://duckduckgo.com/?q=example.com%3A99999", resolve("example.com:99999"))
+    }
+
+    @Test
+    fun `filterListManager treats HTTP 304 as success and skips no-op toggles`() =
+        kotlinx.coroutines.runBlocking {
+            val tempDir = java.nio.file.Files.createTempDirectory("d1dm_filter_304_test").toFile()
+            val server = okhttp3.mockwebserver.MockWebServer()
+            server.start()
+            try {
+                server.enqueue(
+                    okhttp3.mockwebserver.MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("ETag", "\"v1\"")
+                        .setBody("||cached-block.example^\n")
+                )
+                server.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(304))
+
+                val blocker = AdBlocker()
+                val manager = com.example.engine.browser.FilterListManager(
+                    baseDir = tempDir,
+                    okHttpClient = okhttp3.OkHttpClient(),
+                    adBlocker = blocker,
+                    urlOverrides = mapOf(
+                        com.example.engine.browser.FilterListId.EASYLIST to server.url("/easylist.txt").toString()
+                    )
+                )
+                manager.toggleList(com.example.engine.browser.FilterListId.EASYPRIVACY, false)
+                manager.toggleList(com.example.engine.browser.FilterListId.UBLOCK_FILTERS, false)
+                manager.toggleList(com.example.engine.browser.FilterListId.BRAVE_SHIELDS, false)
+
+                assertTrue(manager.updateList(com.example.engine.browser.FilterListId.EASYLIST))
+                assertTrue(blocker.shouldBlock("https://cached-block.example/ad.js", "portal.example"))
+                assertEquals(null, server.takeRequest().getHeader("If-None-Match"))
+
+                // Conditional request gets 304 -> reported as success, cached rules stay active
+                assertTrue(manager.updateList(com.example.engine.browser.FilterListId.EASYLIST))
+                assertEquals("\"v1\"", server.takeRequest().getHeader("If-None-Match"))
+                assertTrue(blocker.shouldBlock("https://cached-block.example/ad.js", "portal.example"))
+                assertEquals(2, server.requestCount)
+
+                // Toggling already-enabled list is a no-op and must not trigger another request
+                manager.toggleList(com.example.engine.browser.FilterListId.EASYLIST, true)
+                assertEquals(2, server.requestCount)
+            } finally {
+                server.shutdown()
+                tempDir.deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `abpEngine enforces hostname boundaries for googlevideo youtube ad parameters`() {
+        val blocker = AdBlocker()
+        assertTrue(
+            blocker.evaluateRequest(
+                requestUrl = "https://rr1---sn-4g5e6ns7.googlevideo.com/videoplayback?itag=18&oad=1&ctier=L",
+                pageHost = "m.youtube.com",
+                resourceType = com.example.engine.browser.RequestResourceType.MEDIA
+            ).blocked
+        )
+        assertFalse(
+            blocker.evaluateRequest(
+                requestUrl = "https://evilgooglevideo.com/videoplayback?itag=18&oad=1&ctier=L",
+                pageHost = "m.youtube.com",
+                resourceType = com.example.engine.browser.RequestResourceType.MEDIA
+            ).blocked
+        )
+    }
+
+    @Test
+    fun `adBlocker scripts are idempotent and keep safe layout without destructive guards`() {
+        val both = AdBlocker.buildCosmeticScript(adBlockEnabled = true, blockPopups = true)
+        assertTrue(both.contains("__d1dmPopupBootstrap"))
+        assertTrue(both.contains("__d1dmYtAdStripInit"))
+        assertTrue(both.contains("__d1dm_ad_css"))
+        assertTrue(both.contains("ytd-ad-slot-renderer"))
+
+        val popupOnly = AdBlocker.buildCosmeticScript(adBlockEnabled = false, blockPopups = true)
+        assertTrue(popupOnly.contains("__d1dmPopupBootstrap"))
+        assertFalse(popupOnly.contains("__d1dm_ad_css"))
+
+        val bootstrap = AdBlocker.buildDocumentStartBootstrapJs()
+        assertTrue(bootstrap.contains("__d1dmDocStartRan"))
+        assertTrue(bootstrap.contains("__d1dmStealthApplied"))
+        assertTrue(bootstrap.contains("__d1dmHooked"))
+        assertTrue(bootstrap.contains("__d1dm_ad_css"))
+
+        val layoutGuard = com.example.engine.browser.JsBridgeScripts.MOBILE_LAYOUT_GUARD_JS
+        assertTrue(layoutGuard.contains("__d1dmClampMobileLayout"))
+        assertFalse(layoutGuard.contains("__d1dm_mobile_fit"))
+        assertFalse(layoutGuard.contains("document.querySelectorAll('body > *"))
+        assertTrue(com.example.engine.browser.JsBridgeScripts.STEALTH_JS.contains("__d1dmStealthApplied"))
+        assertTrue(com.example.engine.browser.JsBridgeScripts.MEDIA_DETECTOR_JS.contains("__d1dmHooked"))
+    }
+
+    @Test
+    fun `blockingStrengthMode maps ids and falls back to easy`() {
+        assertEquals(BlockingStrengthMode.EASY, BlockingStrengthMode.fromId(null))
+        assertEquals(BlockingStrengthMode.EASY, BlockingStrengthMode.fromId("nope"))
+        assertEquals(BlockingStrengthMode.EASY, BlockingStrengthMode.fromId("easy"))
+        assertEquals(BlockingStrengthMode.MEDIUM, BlockingStrengthMode.fromId("medium"))
+        assertEquals(BlockingStrengthMode.HARD, BlockingStrengthMode.fromId("hard"))
+        assertEquals("easy", BlockingStrengthMode.EASY.id)
+        assertEquals("medium", BlockingStrengthMode.MEDIUM.id)
+        assertEquals("hard", BlockingStrengthMode.HARD.id)
+    }
+
+    @Test
+    fun `filter catalog ships anti-circumvention and badware lists enabled by default`() {
+        val antiCv = com.example.engine.browser.FilterListId.fromId("anti_circumvention")
+        val badware = com.example.engine.browser.FilterListId.fromId("ublock_badware")
+        assertTrue(antiCv != null)
+        assertTrue(badware != null)
+        assertTrue(antiCv!!.defaultEnabled)
+        assertTrue(badware!!.defaultEnabled)
+        assertTrue(antiCv.downloadUrl.startsWith("https://"))
+        assertTrue(badware.downloadUrl.startsWith("https://"))
+        assertTrue(antiCv.title.isNotBlank())
+        assertTrue(badware.description.isNotBlank())
+    }
+
+    @Test
+    fun `blocking strength easy leaves third-party alone while medium and hard block it`() {
+        val blocker = AdBlocker()
+        val engine = blocker.abpEngine
+        val scriptUrl = "https://cdn.other.example/app.js"
+        val imageUrl = "https://cdn.other.example/pic.png"
+        val frameUrl = "https://cdn.other.example/frame.html"
+
+        // EASY (default): only filter-list rules apply, so neutral third-party stays.
+        engine.blockingStrength = BlockingStrengthMode.EASY
+        assertFalse(
+            blocker.evaluateRequest(scriptUrl, "mypage.example", com.example.engine.browser.RequestResourceType.SCRIPT).blocked
+        )
+
+        // MEDIUM: third-party scripts, iframes and XHR are blocked; images/styles are not.
+        engine.blockingStrength = BlockingStrengthMode.MEDIUM
+        assertTrue(
+            blocker.evaluateRequest(scriptUrl, "mypage.example", com.example.engine.browser.RequestResourceType.SCRIPT).blocked
+        )
+        assertTrue(
+            blocker.evaluateRequest(frameUrl, "mypage.example", com.example.engine.browser.RequestResourceType.SUBDOCUMENT).blocked
+        )
+        assertFalse(
+            blocker.evaluateRequest(imageUrl, "mypage.example", com.example.engine.browser.RequestResourceType.IMAGE).blocked
+        )
+
+        // HARD: every third-party resource is blocked, including images.
+        engine.blockingStrength = BlockingStrengthMode.HARD
+        assertTrue(
+            blocker.evaluateRequest(imageUrl, "mypage.example", com.example.engine.browser.RequestResourceType.IMAGE).blocked
+        )
+        assertTrue(
+            blocker.evaluateRequest(scriptUrl, "mypage.example", com.example.engine.browser.RequestResourceType.SCRIPT).blocked
+        )
+
+        // First-party requests are never affected by the blocking strength.
+        engine.blockingStrength = BlockingStrengthMode.HARD
+        assertFalse(
+            blocker.evaluateRequest("https://cdn.other.example/app.js", "cdn.other.example", com.example.engine.browser.RequestResourceType.SCRIPT).blocked
+        )
+    }
+
+    @Test
+    fun `changing blocking strength invalidates cached decisions`() {
+        val blocker = AdBlocker()
+        val engine = blocker.abpEngine
+        val url = "https://cdn.cachebust.example/x.js"
+
+        // Warm the cache with a clean EASY decision for this exact request.
+        engine.blockingStrength = BlockingStrengthMode.EASY
+        assertFalse(
+            blocker.evaluateRequest(url, "home.example", com.example.engine.browser.RequestResourceType.SCRIPT).blocked
+        )
+        // Same request again hits the cache and stays clean.
+        assertFalse(
+            blocker.evaluateRequest(url, "home.example", com.example.engine.browser.RequestResourceType.SCRIPT).blocked
+        )
+
+        // Switching strength must drop the stale "not blocked" cache entry.
+        engine.blockingStrength = BlockingStrengthMode.MEDIUM
+        assertTrue(
+            blocker.evaluateRequest(url, "home.example", com.example.engine.browser.RequestResourceType.SCRIPT).blocked
+        )
     }
 }
 

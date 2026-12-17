@@ -6,6 +6,7 @@ import com.example.data.local.db.HistoryEntity
 import com.example.data.local.db.TabEntity
 import com.example.data.local.prefs.SettingsDataStore
 import com.example.domain.model.AppSettings
+import com.example.domain.model.BlockingStrengthMode
 import com.example.domain.model.BookmarkItem
 import com.example.domain.model.BrowserTab
 import com.example.domain.model.HistoryItem
@@ -24,6 +25,7 @@ class SettingsRepository(private val dataStore: SettingsDataStore) {
     suspend fun setWifiOnlyDefault(enabled: Boolean) = dataStore.setWifiOnlyDefault(enabled)
     suspend fun setAdBlockEnabled(enabled: Boolean) = dataStore.setAdBlockEnabled(enabled)
     suspend fun setBlockPopups(enabled: Boolean) = dataStore.setBlockPopups(enabled)
+    suspend fun setBlockingStrength(mode: BlockingStrengthMode) = dataStore.setBlockingStrength(mode)
     suspend fun setThemeMode(mode: ThemeMode) = dataStore.setThemeMode(mode)
     suspend fun setGithubToken(token: String) = dataStore.setGithubToken(token)
     suspend fun setCustomAdBlockRules(rules: String) = dataStore.setCustomAdBlockRules(rules)
