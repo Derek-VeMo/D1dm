@@ -433,7 +433,10 @@ class AdBlocker(
         "adrecover.com",
         "getadmiral.com",
         "consent.cookiebot.com",
-        "cdn.cookielaw.org"
+        "cdn.cookielaw.org",
+        // Adult-site house-ad / promo networks (faphouse banners on xhamster & similar)
+        "faphouse.com",
+        "faphouse.net"
     )
 
     private val adSubdomainLabels = hashSetOf(
@@ -481,7 +484,8 @@ class AdBlocker(
         "betteradsystem",
         "adspyglass",
         "rollerads",
-        "galaksion"
+        "galaksion",
+        "faphouse"
     )
 
     private val blockedPathFragments = listOf(

@@ -833,6 +833,22 @@ class StreamAndBrowserEngineTest {
     }
 
     @Test
+    fun `adBlocker blocks faphouse adult house-ad network domains and subdomains`() {
+        val blocker = AdBlocker()
+        assertTrue(blocker.shouldBlock("https://faphouse.com/banner.js", "xhamster.com"))
+        assertTrue(
+            blocker.evaluateRequest(
+                "https://cdn.faphouse.com/ads/holiday-banner.png",
+                "xhamster.com",
+                com.example.engine.browser.RequestResourceType.IMAGE
+            ).blocked
+        )
+        assertTrue(blocker.shouldBlock("https://faphouse.net/pic.jpg", "pornsite.example"))
+        // A clean, unrelated host must not be affected.
+        assertFalse(blocker.shouldBlock("https://xhamster.com/thumbs/abc123.jpg", "xhamster.com"))
+    }
+
+    @Test
     fun `blockingStrengthMode maps ids and falls back to easy`() {
         assertEquals(BlockingStrengthMode.EASY, BlockingStrengthMode.fromId(null))
         assertEquals(BlockingStrengthMode.EASY, BlockingStrengthMode.fromId("nope"))
