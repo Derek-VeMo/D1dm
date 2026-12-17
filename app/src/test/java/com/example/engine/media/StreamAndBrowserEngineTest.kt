@@ -938,6 +938,45 @@ class StreamAndBrowserEngineTest {
             blocker.evaluateRequest(url, "home.example", com.example.engine.browser.RequestResourceType.SCRIPT).blocked
         )
     }
+
+    @Test
+    fun `webViewPool LRU discards oldest background tabs but never the active one`() {
+        val pool = com.example.ui.browser.WebViewPool
+        val now = System.currentTimeMillis()
+        val lastActive = mapOf(
+            "a" to now - 5000,
+            "b" to now - 4000,
+            "c" to now - 3000,
+            "d" to now - 2000,
+            "e" to now - 1000
+        )
+
+        // Active + 5 background = 6 warm, budget 6 -> nothing discarded.
+        assertTrue(
+            pool.computeTabsToDiscard(listOf("a", "b", "c", "d", "e", "x"), "x", lastActive, 6).isEmpty()
+        )
+
+        // Active + 6 background = 7 warm, budget 6 -> discard the single oldest ("a").
+        assertEquals(
+            setOf("a"),
+            pool.computeTabsToDiscard(listOf("a", "b", "c", "d", "e", "f", "x"), "x", lastActive + ("f" to now), 6)
+        )
+
+        // Active + 5 background = 6 warm, budget 3 -> discard the 3 oldest.
+        assertEquals(
+            setOf("a", "b", "c"),
+            pool.computeTabsToDiscard(listOf("a", "b", "c", "d", "e", "x"), "x", lastActive, 3)
+        )
+
+        // The active tab is never discarded, even when it is the oldest-seen.
+        assertFalse(
+            pool.computeTabsToDiscard(listOf("x", "a", "b"), "x", mapOf("x" to 0L, "a" to 1L, "b" to 2L), 1)
+                .contains("x")
+        )
+
+        // Non-positive budget is a safety no-op.
+        assertTrue(pool.computeTabsToDiscard(listOf("a", "b", "x"), "x", lastActive, 0).isEmpty())
+    }
 }
 
 

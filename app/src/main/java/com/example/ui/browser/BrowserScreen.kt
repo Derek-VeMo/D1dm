@@ -162,6 +162,13 @@ fun BrowserScreen(
         viewModel.consumeBackgroundLoadRequest()
     }
 
+    // Brave/1DM-style memory management: when switching tabs, drop the WebViews of the oldest
+    // background tabs so the active (possibly heavy) tab always has enough memory to load.
+    LaunchedEffect(activeTab?.id) {
+        val tabId = activeTab?.id ?: return@LaunchedEffect
+        webViewPool.discardInactiveBackgroundTabs(tabId)
+    }
+
     BackHandler(enabled = activeTab?.canGoBack == true) {
         val tabId = activeTab?.id ?: return@BackHandler
         webViewPool.get(tabId)?.goBack()

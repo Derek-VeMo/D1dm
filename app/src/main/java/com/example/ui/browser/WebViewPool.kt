@@ -70,6 +70,7 @@ class WebViewPool(
     private val justLoadedOnCreate = mutableMapOf<String, String>()
     private val backgroundTabIds = mutableSetOf<String>()
     private val desktopModeByTab = mutableMapOf<String, Boolean>()
+    private val lastActiveMsByTab = mutableMapOf<String, Long>()
     private var cookiePolicyInitialized = false
     private var serviceWorkerHookInitialized = false
 
@@ -786,10 +787,42 @@ class WebViewPool(
     }
 
     fun resumeTab(tabId: String) {
+        lastActiveMsByTab[tabId] = System.currentTimeMillis()
         backgroundTabIds.remove(tabId)
         val wv = views[tabId] ?: return
         wv.onResume()
         wv.resumeTimers()
+    }
+
+    /**
+     * Frees memory the Brave/1DM way: keeps at most [maxWarmTabs] WebViews alive (the active tab
+     * plus the most-recently-active background tabs) and destroys the WebView of older background
+     * tabs. Discarded tabs keep their URL/title and transparently reload when the user returns to
+     * them, so the active/heavy tab always has enough memory to load.
+     */
+    fun discardInactiveBackgroundTabs(
+        activeTabId: String,
+        maxWarmTabs: Int = MAX_WARM_WEBVIEWS
+    ) {
+        val toDiscard = computeTabsToDiscard(views.keys, activeTabId, lastActiveMsByTab, maxWarmTabs)
+        if (toDiscard.isEmpty()) return
+        toDiscard.forEach { discardWebView(it) }
+    }
+
+    private fun discardWebView(tabId: String) {
+        val wv = views.remove(tabId) ?: return
+        lastActiveMsByTab.remove(tabId)
+        lastRequestedUrls.remove(tabId)
+        justLoadedOnCreate.remove(tabId)
+        backgroundTabIds.remove(tabId)
+        runCatching {
+            pauseWebViewMedia(wv)
+            wv.onPause()
+            wv.stopLoading()
+            (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+            wv.removeAllViews()
+            wv.destroy()
+        }
     }
 
     fun pauseAll() {
@@ -839,6 +872,7 @@ class WebViewPool(
         justLoadedOnCreate.remove(tabId)
         backgroundTabIds.remove(tabId)
         desktopModeByTab.remove(tabId)
+        lastActiveMsByTab.remove(tabId)
         adBlocker.clearTab(tabId)
         val webView = views.remove(tabId) ?: return
         pauseWebViewMedia(webView)
@@ -861,6 +895,7 @@ class WebViewPool(
         justLoadedOnCreate.clear()
         backgroundTabIds.clear()
         desktopModeByTab.clear()
+        lastActiveMsByTab.clear()
         views.keys.toList().forEach { adBlocker.clearTab(it) }
         views.values.forEach { wv ->
             pauseWebViewMedia(wv)
@@ -952,5 +987,31 @@ class WebViewPool(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         const val MOBILE_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+
+        /** Maximum WebViews kept alive at once (active tab + recent background tabs). */
+        const val MAX_WARM_WEBVIEWS = 6
+
+        /**
+         * Pure LRU selection used by [discardInactiveBackgroundTabs]: returns the background tabs
+         * whose WebView should be destroyed so that no more than [maxWarmTabs] WebViews (including
+         * [activeTabId]) stay warm. The active tab is never discarded. Returns an empty set when
+         * the count is already within budget or [maxWarmTabs] is not positive.
+         */
+        fun computeTabsToDiscard(
+            warmTabIds: Collection<String>,
+            activeTabId: String,
+            lastActiveMs: Map<String, Long>,
+            maxWarmTabs: Int
+        ): Set<String> {
+            if (maxWarmTabs < 1) return emptySet()
+            val background = warmTabIds.filter { it != activeTabId }
+            val totalWarm = background.size + 1
+            if (totalWarm <= maxWarmTabs) return emptySet()
+            val excess = totalWarm - maxWarmTabs
+            return background
+                .sortedBy { lastActiveMs[it] ?: 0L }
+                .take(excess)
+                .toSet()
+        }
     }
 }
