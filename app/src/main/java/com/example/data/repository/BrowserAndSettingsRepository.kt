@@ -10,6 +10,7 @@ import com.example.domain.model.BlockingStrengthMode
 import com.example.domain.model.BookmarkItem
 import com.example.domain.model.BrowserTab
 import com.example.domain.model.HistoryItem
+import com.example.domain.model.OmnibarPosition
 import com.example.domain.model.SearchEngineOption
 import com.example.domain.model.ThemeMode
 import kotlinx.coroutines.flow.Flow
@@ -29,6 +30,10 @@ class SettingsRepository(private val dataStore: SettingsDataStore) {
     suspend fun setThemeMode(mode: ThemeMode) = dataStore.setThemeMode(mode)
     suspend fun setGithubToken(token: String) = dataStore.setGithubToken(token)
     suspend fun setCustomAdBlockRules(rules: String) = dataStore.setCustomAdBlockRules(rules)
+    suspend fun setOmnibarPosition(position: OmnibarPosition) = dataStore.setOmnibarPosition(position)
+    suspend fun setIncognitoAllowMediaThirdPartyCookies(enabled: Boolean) =
+        dataStore.setIncognitoAllowMediaThirdPartyCookies(enabled)
+    suspend fun setAutoDetectJsonMedia(enabled: Boolean) = dataStore.setAutoDetectJsonMedia(enabled)
 }
 
 class BrowserRepository(private val dao: BrowserDao) {

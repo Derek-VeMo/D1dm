@@ -79,6 +79,14 @@ enum class FilterListId(
         downloadUrl = "https://ublockorigin.github.io/uAssets/filters/badware.txt",
         licenseName = "GPL-3.0",
         defaultEnabled = true
+    ),
+    FANBOY_ANNOYANCES(
+        id = "fanboy_annoyances",
+        title = "Fanboy Annoyances & Pop-ups",
+        description = "Elimina overlays molestos, pop-ups de cookies, widgets flotantes y desvíos intrusivos.",
+        downloadUrl = "https://easylist-downloads.adblockplus.org/fanboy-annoyance.txt",
+        licenseName = "GPL-3.0 / CC BY-SA 3.0",
+        defaultEnabled = false
     );
 
     companion object {

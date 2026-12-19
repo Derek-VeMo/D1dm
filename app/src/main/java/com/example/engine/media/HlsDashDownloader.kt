@@ -28,6 +28,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -109,6 +110,7 @@ class HlsDashDownloader(
                 audioOnly = audioOnly,
                 clipStartMs = clipStartMs,
                 clipEndMs = clipEndMs,
+                connectionsCount = task.connectionsCount,
                 headers = headers,
                 workDir = workDir,
                 outputMp4 = outputFile,
@@ -124,6 +126,7 @@ class HlsDashDownloader(
                 audioOnly = audioOnly,
                 clipStartMs = clipStartMs,
                 clipEndMs = clipEndMs,
+                connectionsCount = task.connectionsCount,
                 headers = headers,
                 workDir = workDir,
                 outputMp4 = outputFile,
@@ -170,6 +173,7 @@ class HlsDashDownloader(
         audioOnly: Boolean,
         clipStartMs: Long?,
         clipEndMs: Long?,
+        connectionsCount: Int,
         headers: Map<String, String>,
         workDir: File,
         outputMp4: File,
@@ -220,12 +224,15 @@ class HlsDashDownloader(
         val totalSegments = videoPlaylist.segments.size + (audioPlaylist?.segments?.size ?: 0)
         val completedSegments = AtomicLong(0L)
         val downloadedBytes = AtomicLong(0L)
+        val speedMeter = SpeedMeter()
         val keyCache = mutableMapOf<String, ByteArray>()
+        val workers = connectionsCount.coerceIn(1, 16)
 
         val videoDir = File(workDir, "hls_video").apply { mkdirs() }
         val videoTrack = downloadHlsTrackSegments(
             playlist = videoPlaylist,
             trackDir = videoDir,
+            workers = workers,
             headers = headers,
             rateLimiter = rateLimiter,
             keyCache = keyCache,
@@ -234,7 +241,8 @@ class HlsDashDownloader(
                 val done = completedSegments.incrementAndGet()
                 val totalDl = downloadedBytes.addAndGet(bytes)
                 val estTotal = ((totalDl.toDouble() / done) * totalSegments).toLong().coerceAtLeast(totalDl)
-                onProgress(totalDl, estTotal, 0L)
+                val speed = speedMeter.addAndMeasure(bytes)
+                onProgress(totalDl, estTotal, speed)
             }
         )
 
@@ -245,6 +253,7 @@ class HlsDashDownloader(
             audioTrack = downloadHlsTrackSegments(
                 playlist = activeAudioPlaylist,
                 trackDir = audioDir,
+                workers = (workers / 2).coerceIn(1, 6),
                 headers = headers,
                 rateLimiter = rateLimiter,
                 keyCache = keyCache,
@@ -253,7 +262,8 @@ class HlsDashDownloader(
                     val done = completedSegments.incrementAndGet()
                     val totalDl = downloadedBytes.addAndGet(bytes)
                     val estTotal = ((totalDl.toDouble() / done) * totalSegments).toLong().coerceAtLeast(totalDl)
-                    onProgress(totalDl, estTotal, 0L)
+                    val speed = speedMeter.addAndMeasure(bytes)
+                    onProgress(totalDl, estTotal, speed)
                 }
             )
         }
@@ -304,6 +314,7 @@ class HlsDashDownloader(
     private suspend fun downloadHlsTrackSegments(
         playlist: HlsMediaPlaylist,
         trackDir: File,
+        workers: Int,
         headers: Map<String, String>,
         rateLimiter: RateLimiter,
         keyCache: MutableMap<String, ByteArray>,
@@ -314,19 +325,18 @@ class HlsDashDownloader(
         playlist.segments.mapNotNull { it.initSegmentUrl }.distinct().forEachIndexed { idx, initUrl ->
             val initFile = File(trackDir, "init_$idx.mp4")
             if (!initFile.exists() || initFile.length() == 0L) {
-                val bytes = downloadBytes(initUrl, headers, rateLimiter)
-                initFile.writeBytes(bytes)
+                downloadToFileWithRetry(initUrl, initFile, headers, rateLimiter, shouldPause)
             }
             initMapFiles[initUrl] = initFile
         }
 
         playlist.segments.mapNotNull { it.keyUrl }.distinct().forEach { keyUrl ->
             if (!keyCache.containsKey(keyUrl)) {
-                keyCache[keyUrl] = downloadBytes(keyUrl, headers, rateLimiter)
+                keyCache[keyUrl] = downloadBytesWithRetry(keyUrl, headers, rateLimiter, shouldPause)
             }
         }
 
-        val semaphore = Semaphore(4)
+        val semaphore = Semaphore(workers.coerceIn(1, 16))
         val segmentFiles = arrayOfNulls<File>(playlist.segments.size)
 
         coroutineScope {
@@ -337,13 +347,20 @@ class HlsDashDownloader(
                         val ext = if (seg.initSegmentUrl != null) "m4s" else "ts"
                         val segFile = File(trackDir, "seg_${seg.index.toString().padStart(5, '0')}.$ext")
                         if (!segFile.exists() || segFile.length() == 0L) {
-                            var data = downloadBytes(seg.url, headers, rateLimiter)
                             if (seg.keyUrl != null) {
+                                var data = downloadBytesWithRetry(seg.url, headers, rateLimiter, shouldPause)
                                 val key = keyCache[seg.keyUrl]
                                     ?: throw IOException("No se encontró clave AES-128")
                                 data = decryptAes128(data, key, seg.keyIvHex, seg.index)
+                                val tmp = File(trackDir, "${segFile.name}.tmp")
+                                tmp.writeBytes(data)
+                                if (!tmp.renameTo(segFile)) {
+                                    segFile.writeBytes(data)
+                                    tmp.delete()
+                                }
+                            } else {
+                                downloadToFileWithRetry(seg.url, segFile, headers, rateLimiter, shouldPause)
                             }
-                            segFile.writeBytes(data)
                         }
                         segmentFiles[seg.index] = segFile
                         onSegmentDone(segFile.length())
@@ -417,6 +434,7 @@ class HlsDashDownloader(
         audioOnly: Boolean,
         clipStartMs: Long?,
         clipEndMs: Long?,
+        connectionsCount: Int,
         headers: Map<String, String>,
         workDir: File,
         outputMp4: File,
@@ -458,6 +476,8 @@ class HlsDashDownloader(
         val totalSegments = (chosenVideo?.segmentUrls?.size ?: 0) + (chosenAudio?.segmentUrls?.size ?: 0)
         val doneSegments = AtomicLong(0L)
         val downloadedBytes = AtomicLong(0L)
+        val speedMeter = SpeedMeter()
+        val workers = connectionsCount.coerceIn(1, 16)
 
         var videoFile: File? = null
         if (chosenVideo != null) {
@@ -466,6 +486,7 @@ class HlsDashDownloader(
                 track = chosenVideo,
                 outFile = videoFile,
                 tempDir = File(workDir, "dash_v_segs").apply { mkdirs() },
+                workers = workers,
                 headers = headers,
                 rateLimiter = rateLimiter,
                 shouldPause = shouldPause,
@@ -474,7 +495,8 @@ class HlsDashDownloader(
                     val totalDl = downloadedBytes.addAndGet(bytes)
                     val estTotal = ((totalDl.toDouble() / done) * totalSegments.coerceAtLeast(1)).toLong()
                         .coerceAtLeast(totalDl)
-                    onProgress(totalDl, estTotal, 0L)
+                    val speed = speedMeter.addAndMeasure(bytes)
+                    onProgress(totalDl, estTotal, speed)
                 }
             )
         }
@@ -486,6 +508,7 @@ class HlsDashDownloader(
                 track = chosenAudio,
                 outFile = audioFile,
                 tempDir = File(workDir, "dash_a_segs").apply { mkdirs() },
+                workers = (workers / 2).coerceIn(1, 6),
                 headers = headers,
                 rateLimiter = rateLimiter,
                 shouldPause = shouldPause,
@@ -494,7 +517,8 @@ class HlsDashDownloader(
                     val totalDl = downloadedBytes.addAndGet(bytes)
                     val estTotal = ((totalDl.toDouble() / done) * totalSegments.coerceAtLeast(1)).toLong()
                         .coerceAtLeast(totalDl)
-                    onProgress(totalDl, estTotal, 0L)
+                    val speed = speedMeter.addAndMeasure(bytes)
+                    onProgress(totalDl, estTotal, speed)
                 }
             )
         }
@@ -565,6 +589,7 @@ class HlsDashDownloader(
         track: DashTrack,
         outFile: File,
         tempDir: File,
+        workers: Int,
         headers: Map<String, String>,
         rateLimiter: RateLimiter,
         shouldPause: () -> Boolean,
@@ -573,12 +598,12 @@ class HlsDashDownloader(
         val initFile = track.initUrl?.let { initUrl ->
             val f = File(tempDir, "init.mp4")
             if (!f.exists() || f.length() == 0L) {
-                f.writeBytes(downloadBytes(initUrl, headers, rateLimiter))
+                downloadToFileWithRetry(initUrl, f, headers, rateLimiter, shouldPause)
             }
             f
         }
 
-        val semaphore = Semaphore(4)
+        val semaphore = Semaphore(workers.coerceIn(1, 16))
         val segFiles = arrayOfNulls<File>(track.segmentUrls.size)
 
         coroutineScope {
@@ -588,7 +613,7 @@ class HlsDashDownloader(
                         if (shouldPause()) throw DownloadPausedException()
                         val segFile = File(tempDir, "seg_${idx.toString().padStart(5, '0')}.m4s")
                         if (!segFile.exists() || segFile.length() == 0L) {
-                            segFile.writeBytes(downloadBytes(segUrl, headers, rateLimiter))
+                            downloadToFileWithRetry(segUrl, segFile, headers, rateLimiter, shouldPause)
                         }
                         segFiles[idx] = segFile
                         onSegmentDone(segFile.length())
@@ -711,22 +736,157 @@ class HlsDashDownloader(
         }
     }
 
-    private suspend fun downloadBytes(
+    private class SpeedMeter {
+        private val startMs = System.currentTimeMillis()
+        private val totalBytes = AtomicLong(0L)
+        private val windowBytes = AtomicLong(0L)
+        private val lastTickMs = AtomicLong(startMs)
+        @Volatile
+        private var smoothedBps: Long = 0L
+
+        fun addAndMeasure(bytes: Long): Long {
+            val total = totalBytes.addAndGet(bytes)
+            val win = windowBytes.addAndGet(bytes)
+            val now = System.currentTimeMillis()
+            val prev = lastTickMs.get()
+            val elapsed = now - prev
+            if (elapsed >= 350L && lastTickMs.compareAndSet(prev, now)) {
+                val instantBps = (windowBytes.getAndSet(0L) * 1000L) / elapsed.coerceAtLeast(1L)
+                smoothedBps = if (smoothedBps == 0L) {
+                    instantBps
+                } else {
+                    ((smoothedBps * 6L) + (instantBps * 4L)) / 10L
+                }
+            } else if (smoothedBps == 0L) {
+                val totalElapsed = (now - startMs).coerceAtLeast(1L)
+                smoothedBps = (total * 1000L) / totalElapsed
+            } else if (win < 0L) {
+                return smoothedBps
+            }
+            return smoothedBps
+        }
+    }
+
+    private fun isRetryableStatus(code: Int): Boolean =
+        code == 429 || code == 500 || code == 502 || code == 503 || code == 504
+
+    private suspend fun downloadBytesWithRetry(
         url: String,
         headers: Map<String, String>,
-        rateLimiter: RateLimiter
+        rateLimiter: RateLimiter,
+        shouldPause: () -> Boolean,
+        maxAttempts: Int = 3
     ): ByteArray {
-        val req = Request.Builder()
-            .url(url)
-            .applyHeaders(headers)
-            .build()
-        okHttpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code} al descargar segmento")
-            val body = resp.body ?: throw IOException("Segmento vacío")
-            val bytes = body.bytes()
-            rateLimiter.acquire(bytes.size)
-            return bytes
+        var lastError: Exception? = null
+        for (attempt in 0 until maxAttempts) {
+            if (shouldPause()) throw DownloadPausedException()
+            try {
+                val req = Request.Builder()
+                    .url(url)
+                    .applyHeaders(headers)
+                    .build()
+                var retryNeeded = false
+                okHttpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val ex = IOException("HTTP ${resp.code} al descargar segmento")
+                        if (isRetryableStatus(resp.code) && attempt < maxAttempts - 1) {
+                            lastError = ex
+                            retryNeeded = true
+                            return@use
+                        }
+                        throw ex
+                    }
+                    val body = resp.body ?: throw IOException("Segmento vacío")
+                    val bytes = body.bytes()
+                    rateLimiter.acquire(bytes.size)
+                    return bytes
+                }
+                if (retryNeeded) {
+                    delay(350L shl attempt)
+                }
+            } catch (e: DownloadPausedException) {
+                throw e
+            } catch (e: IOException) {
+                lastError = e
+                if (attempt < maxAttempts - 1) {
+                    delay(350L shl attempt)
+                }
+            }
         }
+        throw lastError ?: IOException("No se pudo descargar el segmento")
+    }
+
+    private suspend fun downloadToFileWithRetry(
+        url: String,
+        destFile: File,
+        headers: Map<String, String>,
+        rateLimiter: RateLimiter,
+        shouldPause: () -> Boolean,
+        maxAttempts: Int = 3
+    ) {
+        val tmpFile = File(destFile.parentFile, "${destFile.name}.part")
+        var lastError: Exception? = null
+        for (attempt in 0 until maxAttempts) {
+            if (shouldPause()) throw DownloadPausedException()
+            try {
+                if (tmpFile.exists()) tmpFile.delete()
+                val req = Request.Builder()
+                    .url(url)
+                    .applyHeaders(headers)
+                    .build()
+                var retryNeeded = false
+                okHttpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val ex = IOException("HTTP ${resp.code} al descargar segmento")
+                        if (isRetryableStatus(resp.code) && attempt < maxAttempts - 1) {
+                            lastError = ex
+                            retryNeeded = true
+                            return@use
+                        }
+                        throw ex
+                    }
+                    val body = resp.body ?: throw IOException("Segmento vacío")
+                    FileOutputStream(tmpFile).use { fos ->
+                        val buf = ByteArray(16 * 1024)
+                        val ins = body.byteStream()
+                        while (true) {
+                            if (shouldPause()) throw DownloadPausedException()
+                            val n = ins.read(buf)
+                            if (n == -1) break
+                            if (n == 0) continue
+                            rateLimiter.acquire(n)
+                            fos.write(buf, 0, n)
+                        }
+                    }
+                }
+                if (retryNeeded) {
+                    delay(350L shl attempt)
+                    continue
+                }
+                if (tmpFile.length() == 0L) {
+                    throw IOException("Segmento vacío")
+                }
+                if (destFile.exists()) destFile.delete()
+                if (!tmpFile.renameTo(destFile)) {
+                    tmpFile.inputStream().use { ins ->
+                        FileOutputStream(destFile).use { fos -> ins.copyTo(fos) }
+                    }
+                    tmpFile.delete()
+                }
+                return
+            } catch (e: DownloadPausedException) {
+                tmpFile.delete()
+                throw e
+            } catch (e: IOException) {
+                tmpFile.delete()
+                lastError = e
+                if (attempt < maxAttempts - 1) {
+                    delay(350L shl attempt)
+                }
+            }
+        }
+        tmpFile.delete()
+        throw lastError ?: IOException("No se pudo descargar el segmento")
     }
 
     private fun decryptAes128(

@@ -1,16 +1,26 @@
 package com.example.engine.browser
 
 import android.webkit.WebResourceResponse
+import com.example.domain.model.AdBlockBackendKind
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.util.Locale
 
 /**
- * On-device ad, tracker, pop-up, redirect, service-worker push-ad, and cosmetic
- * ad-container blocker with MutationObserver support and empty-slot collapsing.
+ * Hybrid ad, tracker, pop-up, redirect, service-worker push-ad, and cosmetic blocker.
+ * Uses Brave's native `adblock-rust` engine via JNI whenever `libd1dm_adblock_jni.so` is present,
+ * and seamlessly falls back to the optimized Kotlin [AbpFilterEngine] otherwise.
  */
 class AdBlocker(
-    val abpEngine: AbpFilterEngine = AbpFilterEngine()
+    val abpEngine: AbpFilterEngine = AbpFilterEngine(),
+    val nativeBackend: AdBlockNativeBackend = NativeAdBlockEngine()
 ) {
+
+    private val _activeBackend = MutableStateFlow(nativeBackend.backendKind)
+    val activeBackend: StateFlow<AdBlockBackendKind> = _activeBackend.asStateFlow()
 
     val pausedDomains get() = abpEngine.pausedDomains
     val incognitoPausedByTab get() = abpEngine.incognitoPausedByTab
@@ -450,6 +460,11 @@ class AdBlocker(
         "promo", "sponsor", "sponsored", "trk", "clk"
     )
 
+    // Generic labels that frequently appear on legitimate video/image CDNs (e.g., stats/tags/promo thumbnails)
+    private val ambiguousMediaSubdomainLabels = hashSetOf(
+        "stat", "stats", "tag", "tags", "promo", "click", "redirect", "px", "counter", "banner", "banners"
+    )
+
     private val blockedHostKeywords = listOf(
         "doubleclick",
         "googlesyndication",
@@ -615,16 +630,46 @@ class AdBlocker(
 
     fun clearTabLogs(tabId: String) = abpEngine.clearTabLogs(tabId)
 
-    fun reloadRules(extraRules: List<String>) = abpEngine.reloadRules(extraRules)
+    fun flushTabTelemetry(tabId: String) = abpEngine.flushTabTelemetry(tabId)
 
-    fun reloadFilterPacks(packRules: List<String>, customRules: List<String>? = null) =
+    fun tryLoadNativeBinaryCache(cacheFile: File): Boolean {
+        val loaded = nativeBackend.loadFromCache(cacheFile)
+        _activeBackend.value = nativeBackend.backendKind
+        return loaded
+    }
+
+    fun reloadRules(extraRules: List<String>) {
+        abpEngine.reloadRules(extraRules)
+        if (nativeBackend.isAvailable) {
+            nativeBackend.compileAndCache(extraRules, null)
+            _activeBackend.value = nativeBackend.backendKind
+        }
+    }
+
+    fun reloadFilterPacks(
+        packRules: List<String>,
+        customRules: List<String>? = null,
+        nativeCacheFile: File? = null
+    ) {
         abpEngine.reloadFilterPacks(packRules, customRules)
+        if (nativeBackend.isAvailable) {
+            val merged = if (customRules.isNullOrEmpty()) packRules else packRules + customRules
+            nativeBackend.compileAndCache(merged, nativeCacheFile)
+            _activeBackend.value = nativeBackend.backendKind
+        }
+    }
 
     fun getCosmeticCssForHost(
         pageHost: String?,
         tabId: String? = null,
         isIncognito: Boolean = false
-    ): String = abpEngine.getCosmeticCssForHost(pageHost, tabId, isIncognito)
+    ): String {
+        val cleanHost = AbpFilterEngine.normalizeHost(pageHost) ?: return ""
+        if (isDomainPaused(cleanHost, tabId, isIncognito)) return ""
+        val nativeCss = nativeBackend.getCosmeticCss("https://$cleanHost/")
+        if (!nativeCss.isNullOrBlank()) return nativeCss
+        return abpEngine.getCosmeticCssForHost(cleanHost, tabId, isIncognito)
+    }
 
     fun getProceduralCosmeticJsForHost(
         pageHost: String?,
@@ -636,7 +681,13 @@ class AdBlocker(
         pageHost: String?,
         tabId: String? = null,
         isIncognito: Boolean = false
-    ): String = abpEngine.getScriptletJsForHost(pageHost, tabId, isIncognito)
+    ): String {
+        val cleanHost = AbpFilterEngine.normalizeHost(pageHost) ?: return ""
+        if (isDomainPaused(cleanHost, tabId, isIncognito)) return ""
+        val nativeJs = nativeBackend.getScriptletJs("https://$cleanHost/")
+        if (!nativeJs.isNullOrBlank()) return nativeJs
+        return abpEngine.getScriptletJsForHost(cleanHost, tabId, isIncognito)
+    }
 
     fun getCspPoliciesForPage(
         pageUrl: String,
@@ -686,7 +737,8 @@ class AdBlocker(
         pageHost: String? = null,
         resourceType: RequestResourceType = RequestResourceType.OTHER,
         tabId: String? = null,
-        isIncognito: Boolean = false
+        isIncognito: Boolean = false,
+        immediateEmit: Boolean = true
     ): AdBlockDecision {
         if (!requestUrl.startsWith("http://", ignoreCase = true) &&
             !requestUrl.startsWith("https://", ignoreCase = true)
@@ -698,6 +750,26 @@ class AdBlocker(
             return AdBlockDecision(blocked = false)
         }
         val host = extractHostLower(requestUrl) ?: return AdBlockDecision(blocked = false)
+
+        // Native Brave adblock-rust fast path when bundled and loaded
+        if (nativeBackend.backendKind == AdBlockBackendKind.NATIVE_RUST && !isAllowlistedHost(host)) {
+            val sourceUrl = if (cleanPageHost != null) "https://$cleanPageHost/" else requestUrl
+            nativeBackend.checkRequest(requestUrl, sourceUrl, resourceType)?.let { nativeDecision ->
+                if (!tabId.isNullOrBlank()) {
+                    abpEngine.recordCustomEvent(
+                        tabId = tabId,
+                        pageHost = cleanPageHost,
+                        requestUrl = requestUrl,
+                        resourceType = resourceType,
+                        matchedRule = nativeDecision.matchedRule,
+                        category = nativeDecision.category,
+                        immediateEmit = immediateEmit
+                    )
+                }
+                return nativeDecision
+            }
+        }
+
         val abpDecision = abpEngine.evaluateNormalizedRequest(requestUrl, host, cleanPageHost, resourceType)
         if (abpDecision.blocked) {
             if (!tabId.isNullOrBlank()) {
@@ -707,7 +779,8 @@ class AdBlocker(
                     requestUrl = requestUrl,
                     resourceType = resourceType,
                     matchedRule = abpDecision.matchedRule,
-                    category = abpDecision.category
+                    category = abpDecision.category,
+                    immediateEmit = immediateEmit
                 )
             }
             return abpDecision
@@ -721,7 +794,11 @@ class AdBlocker(
 
         val isBlockedHost = isHostBlocked(host)
         val keywordHit = if (isBlockedHost) null else blockedHostKeywords.firstOrNull { host.contains(it) }
-        val isAdSubdomain = hasAdSubdomainLabel(host)
+        val isAdSubdomain = hasAdSubdomainLabel(
+            host = host,
+            ignoreAmbiguous = (resourceType == RequestResourceType.MEDIA || resourceType == RequestResourceType.IMAGE) &&
+                (cleanPageHost != null && isSameHostOrSite(host, cleanPageHost))
+        )
         val isExplicitAdDomain = isBlockedHost || keywordHit != null
         if (resourceType == RequestResourceType.STYLESHEET && !isExplicitAdDomain) {
             return AdBlockDecision(blocked = false)
@@ -776,7 +853,8 @@ class AdBlocker(
                     requestUrl = requestUrl,
                     resourceType = resourceType,
                     matchedRule = matchedRule,
-                    category = category
+                    category = category,
+                    immediateEmit = immediateEmit
                 )
             }
             return AdBlockDecision(blocked = true, matchedRule = matchedRule, category = category)
@@ -792,7 +870,10 @@ class AdBlocker(
     fun isSameHostOrSite(hostA: String?, hostB: String?): Boolean {
         val a = AbpFilterEngine.normalizeHost(hostA) ?: return false
         val b = AbpFilterEngine.normalizeHost(hostB) ?: return false
-        return a == b || hostMatchesDomain(a, b) || hostMatchesDomain(b, a)
+        if (a == b || hostMatchesDomain(a, b) || hostMatchesDomain(b, a)) return true
+        val regA = AbpFilterEngine.getRegistrableDomain(a)
+        val regB = AbpFilterEngine.getRegistrableDomain(b)
+        return !regA.isNullOrBlank() && regA == regB
     }
 
     private fun hostMatchesDomain(host: String, domain: String): Boolean {
@@ -879,7 +960,7 @@ class AdBlocker(
         return false
     }
 
-    private fun hasAdSubdomainLabel(host: String): Boolean {
+    private fun hasAdSubdomainLabel(host: String, ignoreAmbiguous: Boolean = false): Boolean {
         var start = 0
         val len = host.length
         while (start < len) {
@@ -890,8 +971,11 @@ class AdBlocker(
                 while (end > start && host[end - 1] in '0'..'9') {
                     end--
                 }
-                if (end > start && host.substring(start, end) in adSubdomainLabels) {
-                    return true
+                if (end > start) {
+                    val label = host.substring(start, end)
+                    if (label in adSubdomainLabels && !(ignoreAmbiguous && label in ambiguousMediaSubdomainLabels)) {
+                        return true
+                    }
                 }
             }
             start = dot + 1
@@ -938,6 +1022,17 @@ class AdBlocker(
         resourceType: RequestResourceType,
         acceptHeader: String? = null
     ): WebResourceResponse {
+        // Returning 204 for blocked ad MEDIA lets video players immediately skip preroll slots instead of stalling
+        if (resourceType == RequestResourceType.MEDIA) {
+            return WebResourceResponse(
+                "text/plain",
+                "utf-8",
+                204,
+                "No Content",
+                CORS_HEADERS,
+                ByteArrayInputStream(EMPTY_BYTES)
+            )
+        }
         val (mime, encoding, bytes) = resolveBlockedResponseSpec(resourceType, acceptHeader)
         return WebResourceResponse(
             mime,
@@ -1049,7 +1144,7 @@ class AdBlocker(
                                 Anchor.prototype.click = function() {
                                     var href = (this.href || '');
                                     var tgt = (this.target || '').toLowerCase();
-                                    if ((tgt === '_blank' && !this.isConnected) || popRe.test(href)) {
+                                    if ((tgt === '_blank' && !this.isConnected && href && href.indexOf(location.hostname) === -1) || popRe.test(href)) {
                                         return;
                                     }
                                     return origAnchorClick.apply(this, arguments);
@@ -1058,10 +1153,10 @@ class AdBlocker(
                             var origDispatch = Anchor.prototype.dispatchEvent;
                             if (origDispatch) {
                                 Anchor.prototype.dispatchEvent = function(evt) {
-                                    if (evt && (evt.type === 'click' || evt.type === 'mousedown' || evt.type === 'mouseup')) {
+                                    if (evt && evt.type === 'click') {
                                         var href = (this.href || '');
                                         var tgt = (this.target || '').toLowerCase();
-                                        if (tgt === '_blank' || !this.isConnected || popRe.test(href)) {
+                                        if (popRe.test(href) || (tgt === '_blank' && !this.isConnected && href.indexOf(location.hostname) === -1)) {
                                             return false;
                                         }
                                     }
@@ -1555,10 +1650,14 @@ class AdBlocker(
                 (function() {
                     if (window.__d1dmDocStartRan) return;
                     window.__d1dmDocStartRan = true;
+                    var isTopFrame = true;
+                    try { isTopFrame = (window === window.top); } catch (e) { isTopFrame = false; }
                     ${JsBridgeScripts.STEALTH_JS}
                     try {
                         var bridge = window.$SHIELD_BRIDGE_NAME;
                         var host = (location && location.hostname) ? String(location.hostname) : '';
+                        var lowerHost = host.toLowerCase();
+                        var isYtHost = lowerHost.indexOf('youtube.com') !== -1 || lowerHost.indexOf('youtu.be') !== -1;
                         var allowPopups = bridge && typeof bridge.shouldBlockPopups === 'function' ? !!bridge.shouldBlockPopups(host) : true;
                         var allowAds = bridge && typeof bridge.shouldBlockAds === 'function' ? !!bridge.shouldBlockAds(host) : true;
 
@@ -1566,7 +1665,9 @@ class AdBlocker(
                             $POPUP_JS
                         }
                         if (allowAds) {
-                            $YOUTUBE_AD_STRIP_JS
+                            if (isYtHost) {
+                                $YOUTUBE_AD_STRIP_JS
+                            }
                             if (bridge && typeof bridge.getScriptlets === 'function') {
                                 var scriptletsJs = bridge.getScriptlets(host);
                                 if (scriptletsJs) {
@@ -1590,7 +1691,7 @@ class AdBlocker(
                                     document.addEventListener('DOMContentLoaded', applyCss, { once: true });
                                 }
                             }
-                            if (bridge && typeof bridge.getProceduralCosmeticJs === 'function') {
+                            if (isTopFrame && bridge && typeof bridge.getProceduralCosmeticJs === 'function') {
                                 var procJs = bridge.getProceduralCosmeticJs(host);
                                 if (procJs) {
                                     try { (0, eval)(procJs); } catch (e) {}

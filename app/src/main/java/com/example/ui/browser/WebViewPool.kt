@@ -11,6 +11,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.ServiceWorkerClient
 import android.webkit.ServiceWorkerController
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -62,8 +63,27 @@ class WebViewPool(
         username: String,
         password: String
     ) -> Unit = { _, _, _, _, _ -> },
+    private val onPageError: (
+        tabId: String,
+        url: String,
+        errorCode: Int,
+        description: String
+    ) -> Unit = { _, _, _, _ -> },
+    private val onShowFullscreenView: (
+        view: android.view.View,
+        callback: WebChromeClient.CustomViewCallback
+    ) -> Unit = { _, _ -> },
+    private val onHideFullscreenView: () -> Unit = {},
+    private val onJsonMediaPayload: (
+        tabId: String,
+        pageUrl: String,
+        pageTitle: String,
+        payload: String
+    ) -> Unit = { _, _, _, _ -> },
     private val isAdBlockEnabled: () -> Boolean,
-    private val isPopupBlockEnabled: () -> Boolean
+    private val isPopupBlockEnabled: () -> Boolean,
+    private val isIncognitoThirdPartyCookiesAllowed: () -> Boolean = { true },
+    private val isAutoDetectJsonMediaEnabled: () -> Boolean = { true }
 ) {
     private val views = mutableMapOf<String, WebView>()
     private val lastRequestedUrls = mutableMapOf<String, String>()
@@ -73,6 +93,23 @@ class WebViewPool(
     private val lastActiveMsByTab = mutableMapOf<String, Long>()
     private var cookiePolicyInitialized = false
     private var serviceWorkerHookInitialized = false
+    private var resolvedMobileUa: String? = null
+    private var resolvedDesktopUa: String? = null
+
+    private fun resolveUserAgent(context: android.content.Context, isDesktopMode: Boolean): String {
+        if (resolvedMobileUa == null || resolvedDesktopUa == null) {
+            val defaultUa = runCatching { WebSettings.getDefaultUserAgent(context) }.getOrNull().orEmpty()
+            val versionMatch = CHROME_VERSION_REGEX.find(defaultUa)?.groupValues?.getOrNull(1)
+            if (defaultUa.isNotBlank() && versionMatch != null) {
+                resolvedMobileUa = defaultUa.replace("; wv)", ")").replace(" Version/4.0", "")
+                resolvedDesktopUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$versionMatch Safari/537.36"
+            } else {
+                resolvedMobileUa = MOBILE_USER_AGENT
+                resolvedDesktopUa = DESKTOP_USER_AGENT
+            }
+        }
+        return if (isDesktopMode) resolvedDesktopUa ?: DESKTOP_USER_AGENT else resolvedMobileUa ?: MOBILE_USER_AGENT
+    }
 
     private fun ensureServiceWorkerAdBlockHook() {
         if (serviceWorkerHookInitialized) return
@@ -121,7 +158,7 @@ class WebViewPool(
         var lastReportedProgress = -1
         var docStartInjected = false
 
-        val userAgent = if (isDesktopMode) DESKTOP_USER_AGENT else MOBILE_USER_AGENT
+        val userAgent = resolveUserAgent(context, isDesktopMode)
 
         val webView = WebView(context).apply {
             isScrollbarFadingEnabled = true
@@ -147,7 +184,8 @@ class WebViewPool(
                 userAgentString = userAgent
                 setSupportMultipleWindows(true)
                 javaScriptCanOpenWindowsAutomatically = false
-                cacheMode = if (isIncognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
+                // Use LOAD_DEFAULT even in incognito (wiped on close) so adaptive video/previews don't re-fetch constantly.
+                cacheMode = WebSettings.LOAD_DEFAULT
             }
 
             val cookieManager = CookieManager.getInstance()
@@ -155,7 +193,10 @@ class WebViewPool(
                 cookieManager.setAcceptCookie(true)
                 cookiePolicyInitialized = true
             }
-            cookieManager.setAcceptThirdPartyCookies(this, !isIncognito)
+            cookieManager.setAcceptThirdPartyCookies(
+                this,
+                if (isIncognito) isIncognitoThirdPartyCookiesAllowed() else true
+            )
 
             addJavascriptInterface(
                 object {
@@ -210,6 +251,14 @@ class WebViewPool(
                                 playerJsUrl.takeIf { it.isNotBlank() }
                             )
                         }
+                    }
+
+                    @JavascriptInterface
+                    fun onJsonMediaPayload(payload: String) {
+                        if (!isAutoDetectJsonMediaEnabled() || payload.isBlank()) return
+                        val latestUrl = currentPageUrl.get()
+                        val latestTitle = currentPageTitle.get()
+                        onJsonMediaPayload(tabId, latestUrl, latestTitle, payload)
                     }
                 },
                 JsBridgeScripts.BRIDGE_NAME
@@ -421,7 +470,8 @@ class WebViewPool(
                             pageHost = pageHost,
                             resourceType = resType,
                             tabId = tabId,
-                            isIncognito = isIncognito
+                            isIncognito = isIncognito,
+                            immediateEmit = false
                         )
                         if (decision.blocked) {
                             onAdBlocked()
@@ -561,6 +611,24 @@ class WebViewPool(
                     }
                 }
 
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?
+                ) {
+                    if (request?.isForMainFrame != true) return
+                    val failUrl = request.url?.toString().orEmpty()
+                    val code = error?.errorCode ?: -1
+                    val desc = error?.description?.toString().orEmpty()
+                    if (desc.contains("ERR_ABORTED", ignoreCase = true) ||
+                        desc.contains("ERR_BLOCKED_BY_CLIENT", ignoreCase = true) ||
+                        failUrl.startsWith("about:", ignoreCase = true)
+                    ) {
+                        return
+                    }
+                    onPageError(tabId, failUrl, code, desc)
+                }
+
                 override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                     super.doUpdateVisitedHistory(view, url, isReload)
                     val currentUrl = url ?: return
@@ -598,6 +666,21 @@ class WebViewPool(
                     return emptyPoster ?: Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).also {
                         emptyPoster = it
                     }
+                }
+
+                override fun onShowCustomView(
+                    view: android.view.View?,
+                    callback: CustomViewCallback?
+                ) {
+                    if (view != null && callback != null) {
+                        onShowFullscreenView(view, callback)
+                    } else {
+                        super.onShowCustomView(view, callback)
+                    }
+                }
+
+                override fun onHideCustomView() {
+                    onHideFullscreenView()
                 }
 
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -757,11 +840,20 @@ class WebViewPool(
     fun setDesktopMode(tabId: String, isDesktopMode: Boolean, reloadIfLoaded: Boolean = false) {
         desktopModeByTab[tabId] = isDesktopMode
         val wv = views[tabId] ?: return
-        wv.settings.userAgentString = if (isDesktopMode) DESKTOP_USER_AGENT else MOBILE_USER_AGENT
+        wv.settings.userAgentString = resolveUserAgent(wv.context, isDesktopMode)
         wv.settings.loadWithOverviewMode = true
         if (reloadIfLoaded) {
             wv.reload()
         }
+    }
+
+    fun requestMediaRescan(tabId: String) {
+        val wv = views[tabId] ?: return
+        wv.evaluateJavascript(
+            "(function(){try{if(typeof window.__d1dmForceMediaRescan==='function'){window.__d1dmForceMediaRescan();}}catch(e){}})();",
+            null
+        )
+        wv.evaluateJavascript(JsBridgeScripts.MEDIA_DETECTOR_JS, null)
     }
 
     fun requestYouTubeSnapshot(tabId: String) {
@@ -983,10 +1075,12 @@ class WebViewPool(
     }
 
     companion object {
+        private val CHROME_VERSION_REGEX = Regex("""Chrome/([0-9.]+)""")
+
         const val DESKTOP_USER_AGENT =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
         const val MOBILE_USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
 
         /** Maximum WebViews kept alive at once (active tab + recent background tabs). */
         const val MAX_WARM_WEBVIEWS = 6

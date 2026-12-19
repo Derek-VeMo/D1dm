@@ -1,5 +1,13 @@
 package com.example.ui.navigation
 
+import android.app.Activity
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebChromeClient
+import android.widget.FrameLayout
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -30,12 +38,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -157,6 +172,29 @@ fun D1dmAppRoot(container: AppContainer) {
         }
     }
 
+    var fullscreenView by remember { mutableStateOf<View?>(null) }
+    var fullscreenCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
+
+    val exitFullscreen: () -> Unit = remember {
+        {
+            val cb = fullscreenCallback
+            fullscreenView = null
+            fullscreenCallback = null
+            runCatching { cb?.onCustomViewHidden() }
+        }
+    }
+
+    LaunchedEffect(fullscreenView) {
+        val window = (context as? Activity)?.window ?: return@LaunchedEffect
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (fullscreenView != null) {
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
     val webViewPool = remember(container) {
         WebViewPool(
             adBlocker = container.adBlocker,
@@ -193,8 +231,24 @@ fun D1dmAppRoot(container: AppContainer) {
             onCredentialsSubmitted = { tabId, pageUrl, siteTitle, username, password ->
                 browserViewModel.onCredentialsSubmitted(tabId, pageUrl, siteTitle, username, password)
             },
+            onPageError = { tabId, url, errorCode, description ->
+                browserViewModel.onPageError(tabId, url, errorCode, description)
+            },
+            onShowFullscreenView = { view, callback ->
+                fullscreenView = view
+                fullscreenCallback = callback
+            },
+            onHideFullscreenView = {
+                fullscreenView = null
+                fullscreenCallback = null
+            },
+            onJsonMediaPayload = { tabId, pageUrl, pageTitle, payload ->
+                browserViewModel.onJsonMediaPayload(tabId, pageUrl, pageTitle, payload)
+            },
             isAdBlockEnabled = { browserViewModel.adBlockEnabledFlag },
-            isPopupBlockEnabled = { browserViewModel.blockPopupsFlag }
+            isPopupBlockEnabled = { browserViewModel.blockPopupsFlag },
+            isIncognitoThirdPartyCookiesAllowed = { browserViewModel.incognitoMedia3pCookiesFlag },
+            isAutoDetectJsonMediaEnabled = { browserViewModel.autoDetectJsonMediaFlag }
         )
     }
 
@@ -391,6 +445,42 @@ fun D1dmAppRoot(container: AppContainer) {
         },
         onDismiss = appUpdateManager::dismissDialog
     )
+
+    val activeFullscreenView = fullscreenView
+    if (activeFullscreenView != null) {
+        BackHandler(enabled = true, onBack = exitFullscreen)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .testTag("fullscreen_video_overlay")
+        ) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    FrameLayout(ctx).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    }
+                },
+                update = { containerLayout ->
+                    if (activeFullscreenView.parent !== containerLayout) {
+                        (activeFullscreenView.parent as? ViewGroup)?.removeView(activeFullscreenView)
+                        containerLayout.removeAllViews()
+                        containerLayout.addView(
+                            activeFullscreenView,
+                            FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                        )
+                    }
+                }
+            )
+        }
+    }
 }
 
 @Composable

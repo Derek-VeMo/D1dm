@@ -977,6 +977,93 @@ class StreamAndBrowserEngineTest {
         // Non-positive budget is a safety no-op.
         assertTrue(pool.computeTabsToDiscard(listOf("a", "b", "x"), "x", lastActive, 0).isEmpty())
     }
+
+    @Test
+    fun `pageMediaExtractor parses mediaDefinitions, escaped URLs, skips ads, and separates previews`() {
+        val payload = """
+            {
+              "video_title": "Sample Stream",
+              "video_duration": 640,
+              "mediaDefinitions": [
+                {"format": "hls", "quality": "1080", "videoUrl": "https:\/\/cdn.example.com\/videos\/123\/master.m3u8?token=a\u0026exp=9"},
+                {"format": "mp4", "quality": "720", "videoUrl": "https:\/\/cdn.example.com\/videos\/123\/720p.mp4?token=b"},
+                {"format": "mp4", "quality": "480", "videoUrl": "https:\/\/cdn.example.com\/thumbs\/mediabook_480p.mp4"},
+                {"format": "mp4", "quality": "720", "videoUrl": "https:\/\/ads.doubleclick.net\/preroll.mp4"}
+              ]
+            }
+        """.trimIndent()
+
+        val extracted = com.example.engine.browser.PageMediaExtractor.extractFromPayload(
+            tabId = "tabX",
+            pageUrl = "https://video.example.com/watch/123",
+            pageTitle = "Fallback Title",
+            rawPayload = payload
+        )
+
+        assertEquals(1, extracted.size)
+        val main = extracted[0]
+        assertEquals(com.example.domain.model.StreamFormat.HLS, main.format)
+        assertEquals(com.example.domain.model.MediaDetectionSource.JSON_EXTRACTOR, main.source)
+        assertFalse(main.isShortOrGif)
+        assertEquals(2, main.variants.size)
+        assertTrue(main.url.contains("token=a&exp=9"))
+        assertEquals(640.0, main.durationSec, 0.01)
+    }
+
+    @Test
+    fun `pageMediaExtractor falls back to preview clip when no main stream exists and drops blob urls`() {
+        val previewOnly = """{"sources":[{"src":"blob:https://example.com/123"},{"src":"https://cdn.example.com/preview/hover_t.mp4"}]}"""
+        val extracted = com.example.engine.browser.PageMediaExtractor.extractFromPayload(
+            tabId = "tabP",
+            pageUrl = "https://example.com/view/9",
+            pageTitle = "Preview Page",
+            rawPayload = previewOnly
+        )
+        assertEquals(1, extracted.size)
+        assertTrue(extracted[0].isShortOrGif)
+        assertTrue(extracted[0].url.endsWith("hover_t.mp4"))
+    }
+
+    @Test
+    fun `abpFilterEngine computes eTLD+1 registrable domain and flushes throttled telemetry`() {
+        val engine = com.example.engine.browser.AbpFilterEngine()
+        assertEquals("example.co.uk", com.example.engine.browser.AbpFilterEngine.getRegistrableDomain("media.cdn.example.co.uk"))
+        assertEquals("site.com", com.example.engine.browser.AbpFilterEngine.getRegistrableDomain("www.site.com"))
+        assertEquals("example.com.mx", com.example.engine.browser.AbpFilterEngine.getRegistrableDomain("video.example.com.mx"))
+
+        for (i in 1..20) {
+            engine.recordCustomEvent(
+                tabId = "t_flush",
+                pageHost = "example.com",
+                category = com.example.engine.browser.BlockCategory.AD,
+                resourceType = com.example.engine.browser.RequestResourceType.SCRIPT,
+                requestUrl = "https://ads.test/$i.js",
+                matchedRule = "||ads.test^",
+                immediateEmit = false
+            )
+        }
+        engine.flushTabTelemetry("t_flush")
+        val stats = engine.statsByTab.value["t_flush"]
+        assertEquals(20, stats?.blockedAds)
+        assertEquals(20, engine.logsByTab.value["t_flush"]?.size)
+    }
+
+    @Test
+    fun `nativeAdBlockEngine degrades gracefully to Kotlin fallback when native lib is absent`() {
+        val engine = com.example.engine.browser.NativeAdBlockEngine()
+        assertFalse(engine.isAvailable)
+        assertFalse(engine.compileAndCache(listOf("||ads.test^"), null))
+        val blocker = AdBlocker(nativeBackend = engine)
+        assertEquals(com.example.domain.model.AdBlockBackendKind.KOTLIN_FALLBACK, blocker.activeBackend.value)
+        // First-party media on ambiguous subdomain ("stats") should not be broken
+        val decision = blocker.evaluateRequest(
+            requestUrl = "https://stats.videohost.example/thumb.mp4",
+            pageHost = "www.videohost.example",
+            resourceType = com.example.engine.browser.RequestResourceType.MEDIA,
+            tabId = "t_fp"
+        )
+        assertFalse(decision.blocked)
+    }
 }
 
 

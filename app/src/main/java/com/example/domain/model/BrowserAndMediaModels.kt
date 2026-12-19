@@ -87,6 +87,28 @@ enum class BlockingStrengthMode(
     }
 }
 
+enum class OmnibarPosition(val id: String, val displayName: String) {
+    BOTTOM("bottom", "Inferior (una mano)"),
+    TOP("top", "Superior (clásica)");
+
+    companion object {
+        fun fromId(id: String?): OmnibarPosition =
+            entries.firstOrNull { it.id == id } ?: BOTTOM
+    }
+}
+
+enum class AdBlockBackendKind(val displayName: String) {
+    NATIVE_RUST("Nativo adblock-rust (JNI)"),
+    KOTLIN_FALLBACK("Respaldo Kotlin optimizado")
+}
+
+enum class MediaDetectionSource(val label: String) {
+    NETWORK("Red"),
+    PLAYER_HOOK("Reproductor"),
+    JSON_EXTRACTOR("Extractor JSON"),
+    YOUTUBE_EXTRACTOR("YouTube")
+}
+
 data class AppSettings(
     val searchEngine: SearchEngineOption = SearchEngineOption.DUCKDUCKGO,
     val maxConnections: Int = 8,
@@ -98,7 +120,10 @@ data class AppSettings(
     val blockingStrength: BlockingStrengthMode = BlockingStrengthMode.EASY,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val githubToken: String = "",
-    val customAdBlockRules: String = ""
+    val customAdBlockRules: String = "",
+    val omnibarPosition: OmnibarPosition = OmnibarPosition.BOTTOM,
+    val incognitoAllowMediaThirdPartyCookies: Boolean = true,
+    val autoDetectJsonMedia: Boolean = true
 )
 
 data class BrowserTab(
@@ -186,6 +211,8 @@ data class MediaCandidate(
     val isPlaying: Boolean = false,
     val isShortOrGif: Boolean = false,
     val author: String = "",
+    val source: MediaDetectionSource = MediaDetectionSource.NETWORK,
+    val canonicalKey: String = "",
     val detectedAt: Long = System.currentTimeMillis()
 ) {
     val qualityBadge: String?

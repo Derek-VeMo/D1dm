@@ -2,6 +2,7 @@ package com.example.engine.browser
 
 import com.example.core.storage.FileTypeClassifier
 import com.example.domain.model.MediaCandidate
+import com.example.domain.model.MediaDetectionSource
 import com.example.domain.model.StreamFormat
 import com.example.engine.media.YouTubeExtractor
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -161,15 +162,21 @@ class MediaSniffer(
      */
     fun clearTabForNavigation(tabId: String, nextPageUrl: String) {
         val nextVideoId = YouTubeExtractor.extractVideoId(nextPageUrl)
+        val nextCanonicalPath = nextPageUrl.substringBefore('?').substringBefore('#').trimEnd('/')
         _candidatesByTab.update { current ->
             val existing = current[tabId].orEmpty()
+            if (existing.isEmpty()) return@update current - tabId
             if (nextVideoId != null) {
                 val keepYt = existing.filter { it.id == "${tabId}_yt_$nextVideoId" }
                 if (keepYt.isNotEmpty()) {
                     return@update current + (tabId to keepYt)
                 }
             }
-            current - tabId
+            val keepSamePath = existing.filter { cand ->
+                val prevPath = cand.sourcePageUrl.substringBefore('?').substringBefore('#').trimEnd('/')
+                prevPath.isNotBlank() && prevPath.equals(nextCanonicalPath, ignoreCase = true)
+            }
+            if (keepSamePath.isNotEmpty()) current + (tabId to keepSamePath) else current - tabId
         }
     }
 
@@ -181,7 +188,18 @@ class MediaSniffer(
     }
 
     fun registerExtractedCandidate(tabId: String, candidate: MediaCandidate) {
-        upsertCandidate(tabId, candidate, hasPlaybackState = true)
+        val resolved = if (candidate.id.contains("_yt_") && candidate.source == MediaDetectionSource.NETWORK) {
+            candidate.copy(source = MediaDetectionSource.YOUTUBE_EXTRACTOR)
+        } else {
+            candidate
+        }
+        upsertCandidate(tabId, resolved, hasPlaybackState = true)
+    }
+
+    fun registerExtractedCandidates(tabId: String, candidates: List<MediaCandidate>) {
+        candidates.forEach { candidate ->
+            upsertCandidate(tabId, candidate, hasPlaybackState = true)
+        }
     }
 
     fun hasYouTubeCandidate(tabId: String, videoId: String): Boolean {
@@ -261,7 +279,9 @@ class MediaSniffer(
             format = format,
             sourcePageUrl = pageUrl,
             headers = headers,
-            isShortOrGif = likelyShortOrGif
+            isShortOrGif = likelyShortOrGif,
+            source = MediaDetectionSource.NETWORK,
+            canonicalKey = url.substringBefore('?').substringBefore('#')
         )
 
         return upsertCandidate(tabId, candidate, hasPlaybackState = false)
@@ -331,7 +351,9 @@ class MediaSniffer(
             width = width,
             height = height,
             isPlaying = if (shortOrGif) false else isPlaying,
-            isShortOrGif = shortOrGif
+            isShortOrGif = shortOrGif,
+            source = MediaDetectionSource.PLAYER_HOOK,
+            canonicalKey = url.substringBefore('?').substringBefore('#')
         )
         return upsertCandidate(tabId, candidate, hasPlaybackState = true)
     }
@@ -353,7 +375,15 @@ class MediaSniffer(
         var resultCandidate = incoming
         _candidatesByTab.update { current ->
             val existingList = current[tabId].orEmpty()
-            val existing = existingList.firstOrNull { it.url == incoming.url || (incoming.id.contains("_yt_") && it.id == incoming.id) }
+            val existing = existingList.firstOrNull { cand ->
+                cand.url == incoming.url ||
+                    (incoming.id.contains("_yt_") && cand.id == incoming.id) ||
+                    (incoming.source == MediaDetectionSource.JSON_EXTRACTOR &&
+                        cand.source == MediaDetectionSource.JSON_EXTRACTOR &&
+                        incoming.canonicalKey.isNotBlank() &&
+                        cand.canonicalKey == incoming.canonicalKey &&
+                        cand.isShortOrGif == incoming.isShortOrGif)
+            }
             val merged = if (existing != null) {
                 val resolvedShortOrGif = if (incoming.format != StreamFormat.DIRECT || incoming.durationSec >= 20.0) {
                     incoming.isShortOrGif
@@ -365,18 +395,40 @@ class MediaSniffer(
                     hasPlaybackState -> incoming.isPlaying
                     else -> existing.isPlaying
                 }
+                val mergedVariants = if (incoming.variants.isNotEmpty() || existing.variants.isNotEmpty()) {
+                    (incoming.variants + existing.variants)
+                        .distinctBy { it.url }
+                        .sortedWith(
+                            compareByDescending<com.example.domain.model.StreamVariant> {
+                                it.formatOverride == StreamFormat.HLS || it.formatOverride == StreamFormat.DASH
+                            }.thenByDescending { it.height }.thenByDescending { it.bandwidth }
+                        )
+                } else {
+                    emptyList()
+                }
+                val bestSource = when {
+                    existing.source == MediaDetectionSource.YOUTUBE_EXTRACTOR ||
+                        incoming.source == MediaDetectionSource.YOUTUBE_EXTRACTOR -> MediaDetectionSource.YOUTUBE_EXTRACTOR
+                    existing.source == MediaDetectionSource.JSON_EXTRACTOR ||
+                        incoming.source == MediaDetectionSource.JSON_EXTRACTOR -> MediaDetectionSource.JSON_EXTRACTOR
+                    existing.source == MediaDetectionSource.PLAYER_HOOK ||
+                        incoming.source == MediaDetectionSource.PLAYER_HOOK -> MediaDetectionSource.PLAYER_HOOK
+                    else -> MediaDetectionSource.NETWORK
+                }
                 existing.copy(
-                    url = incoming.url,
+                    url = if (incoming.variants.size >= existing.variants.size) incoming.url else existing.url,
                     title = if (incoming.title.isNotBlank() && !incoming.title.startsWith("media_d1dm")) incoming.title else existing.title,
                     mimeType = if (existing.mimeType.isBlank()) incoming.mimeType else existing.mimeType,
                     sizeBytes = maxOf(existing.sizeBytes, incoming.sizeBytes),
-                    variants = if (incoming.variants.isNotEmpty()) incoming.variants else existing.variants,
+                    variants = mergedVariants,
                     durationSec = if (incoming.durationSec > 0.0) incoming.durationSec else existing.durationSec,
                     width = if (incoming.width > 0) incoming.width else existing.width,
                     height = if (incoming.height > 0) incoming.height else existing.height,
                     isPlaying = resolvedPlaying,
                     isShortOrGif = resolvedShortOrGif,
-                    author = incoming.author.ifBlank { existing.author }
+                    author = incoming.author.ifBlank { existing.author },
+                    source = bestSource,
+                    canonicalKey = existing.canonicalKey.ifBlank { incoming.canonicalKey }
                 )
             } else {
                 incoming
@@ -394,6 +446,7 @@ class MediaSniffer(
     private fun candidateComparator(): Comparator<MediaCandidate> =
         compareBy<MediaCandidate> { it.isShortOrGif }
             .thenByDescending { it.id.contains("_yt_") }
+            .thenByDescending { it.variants.size > 1 }
             .thenByDescending { it.format != StreamFormat.DIRECT }
             .thenByDescending { isMasterManifestUrl(it.url) }
             .thenByDescending { it.durationSec >= 30.0 }
@@ -523,6 +576,74 @@ object JsBridgeScripts {
             }
 
             var mediaRe = /\.(m3u8|mpd|mp4|m4a|mp3|webm|mkv|mov)(\?|#|$)/i;
+            var jsonHintRe = /("mediaDefinitions"|"xplayerSettings"|"videoUrl"|"contentUrl"|flashvars_|\.m3u8|\.mpd)/i;
+            var reportedPayloads = window.__d1dmReportedPayloads || (window.__d1dmReportedPayloads = {});
+
+            function reportJsonPayload(payload) {
+                try {
+                    if (!payload || typeof payload !== 'string' || payload.length < 18 || payload.length > 220000) return;
+                    if (!jsonHintRe.test(payload)) return;
+                    var sig = payload.length + ':' + payload.slice(0, 64) + ':' + payload.slice(-32);
+                    if (reportedPayloads[sig]) return;
+                    reportedPayloads[sig] = 1;
+                    if (window.$BRIDGE_NAME && typeof window.$BRIDGE_NAME.onJsonMediaPayload === 'function') {
+                        window.$BRIDGE_NAME.onJsonMediaPayload(payload);
+                    }
+                } catch (e) {}
+            }
+
+            function scanPerformanceEntries() {
+                try {
+                    if (!window.performance || typeof window.performance.getEntriesByType !== 'function') return;
+                    var entries = window.performance.getEntriesByType('resource');
+                    if (!entries) return;
+                    for (var i = 0; i < entries.length && i < 200; i++) {
+                        var name = entries[i] && entries[i].name;
+                        if (typeof name === 'string' && !adSkipRe.test(name)) {
+                            if (mediaRe.test(name) || name.indexOf('/get_file/') !== -1) {
+                                reportUrl(name, '', false);
+                            }
+                        }
+                    }
+                } catch (e) {}
+            }
+
+            function scanInlineScriptsAndMeta() {
+                try {
+                    var isTop = true;
+                    try { isTop = (window === window.top); } catch (e) { isTop = false; }
+                    if (!isTop) return;
+
+                    var metas = document.querySelectorAll('meta[property^="og:video"], meta[name="twitter:player:stream"]');
+                    for (var m = 0; m < metas.length && m < 12; m++) {
+                        var content = metas[m].getAttribute('content') || '';
+                        if (content && (content.indexOf('http://') === 0 || content.indexOf('https://') === 0)) {
+                            reportUrl(content, metas[m].getAttribute('type') || '', false);
+                        }
+                    }
+
+                    var ldScripts = document.querySelectorAll('script[type="application/ld+json"]');
+                    for (var j = 0; j < ldScripts.length && j < 8; j++) {
+                        var txt = ldScripts[j].textContent || '';
+                        if (txt.indexOf('contentUrl') !== -1 || txt.indexOf('VideoObject') !== -1) {
+                            reportJsonPayload(txt);
+                        }
+                    }
+
+                    var scripts = document.scripts;
+                    if (scripts) {
+                        for (var i = 0; i < scripts.length && i < 45; i++) {
+                            var s = scripts[i];
+                            if (s.src) continue;
+                            var st = s.textContent || '';
+                            if (st.length < 30 || st.length > 220000) continue;
+                            if (jsonHintRe.test(st)) {
+                                reportJsonPayload(st);
+                            }
+                        }
+                    }
+                } catch (e) {}
+            }
 
             function attachDocListeners(doc) {
                 try {
@@ -533,6 +654,9 @@ object JsBridgeScripts {
                             var t = e && e.target;
                             if (t && (t.tagName === 'VIDEO' || t.tagName === 'AUDIO')) {
                                 reportEl(t, forcePlay);
+                                if (forcePlay) {
+                                    scanPerformanceEntries();
+                                }
                             }
                         };
                     };
@@ -564,9 +688,27 @@ object JsBridgeScripts {
                 } catch (e) {}
             }
 
-            function scanDom() {
+            var deepScanDone = false;
+            function scanDom(forceDeep) {
                 scanDoc(document);
+                if (forceDeep || !deepScanDone) {
+                    deepScanDone = true;
+                    scanPerformanceEntries();
+                    scanInlineScriptsAndMeta();
+                }
             }
+
+            window.__d1dmForceMediaRescan = function() {
+                try {
+                    reportedUrls = window.__d1dmReportedUrls = {};
+                    reportedPayloads = window.__d1dmReportedPayloads = {};
+                    var nodes = document.querySelectorAll('video, audio');
+                    for (var i = 0; i < nodes.length && i < 80; i++) {
+                        nodes[i].__d1dmLastKey = '';
+                    }
+                    scanDom(true);
+                } catch (e) {}
+            };
 
             attachDocListeners(document);
 
@@ -581,10 +723,19 @@ object JsBridgeScripts {
                     return origFetch.apply(this, arguments).then(function(resp) {
                         try {
                             if (resp && resp.headers && typeof resp.headers.get === 'function') {
-                                var ct = resp.headers.get('content-type') || '';
+                                var ct = (resp.headers.get('content-type') || '').toLowerCase();
                                 var finalUrl = resp.url || url || '';
                                 if (finalUrl && isMediaContentType(ct)) {
                                     reportUrl(finalUrl, ct.split(';')[0].trim(), false);
+                                } else if (ct.indexOf('json') !== -1 && resp.clone) {
+                                    var cl = parseInt(resp.headers.get('content-length') || '0', 10);
+                                    if (!cl || cl < 200000) {
+                                        resp.clone().text().then(function(txt) {
+                                            if (txt && jsonHintRe.test(txt)) {
+                                                reportJsonPayload(txt);
+                                            }
+                                        }).catch(function() {});
+                                    }
                                 }
                             }
                         } catch (e) {}
@@ -605,10 +756,17 @@ object JsBridgeScripts {
                     this.__d1dmMediaObs = true;
                     this.addEventListener('loadend', function() {
                         try {
-                            var ct = (this.getResponseHeader && this.getResponseHeader('content-type')) || '';
+                            var ct = ((this.getResponseHeader && this.getResponseHeader('content-type')) || '').toLowerCase();
                             var finalUrl = this.responseURL || this.__d1dmMediaUrl || '';
                             if (finalUrl && (isMediaContentType(ct) || (finalUrl.indexOf('.') !== -1 && mediaRe.test(finalUrl)))) {
                                 reportUrl(finalUrl, ct ? ct.split(';')[0].trim() : '', false);
+                            } else if ((ct.indexOf('json') !== -1 || ct.indexOf('javascript') !== -1) &&
+                                (!this.responseType || this.responseType === 'text') &&
+                                typeof this.responseText === 'string' &&
+                                this.responseText.length < 200000 &&
+                                jsonHintRe.test(this.responseText)
+                            ) {
+                                reportJsonPayload(this.responseText);
                             }
                         } catch (e) {}
                     });
@@ -626,8 +784,8 @@ object JsBridgeScripts {
                         if (scanTimer) return;
                         scanTimer = setTimeout(function() {
                             scanTimer = null;
-                            scanDom();
-                        }, 450);
+                            scanDom(false);
+                        }, 1200);
                     });
                     obs.observe(rootNode, { childList: true, subtree: true });
                     window.__d1dmMediaObserver = obs;
@@ -635,19 +793,19 @@ object JsBridgeScripts {
             }
             function onReadyAttach() {
                 attachObserver();
-                scanDom();
+                scanDom(true);
             }
             attachObserver();
             if (!window.__d1dmMediaObserver) {
                 if (document.readyState === 'loading') {
                     document.addEventListener('DOMContentLoaded', onReadyAttach, { once: true });
                 } else {
-                    setTimeout(onReadyAttach, 120);
+                    setTimeout(onReadyAttach, 180);
                 }
             }
-            scanDom();
-            setTimeout(scanDom, 1500);
-            setTimeout(scanDom, 3500);
+            scanDom(false);
+            setTimeout(function() { scanDom(true); }, 1400);
+            setTimeout(function() { scanDom(true); }, 3600);
         })();
     """.trimIndent()
 
@@ -959,21 +1117,6 @@ object JsBridgeScripts {
                     window.chrome = { runtime: {} };
                 }
             } catch (e) {}
-            if (window.MediaSource && typeof window.MediaSource.isTypeSupported === 'function' && !window.__d1dmCodecGuard) {
-                try {
-                    window.__d1dmCodecGuard = true;
-                    var origIsSupported = window.MediaSource.isTypeSupported.bind(window.MediaSource);
-                    window.MediaSource.isTypeSupported = function(mime) {
-                        if (typeof mime === 'string') {
-                            var lower = mime.toLowerCase();
-                            if (lower.indexOf('av01') !== -1 || lower.indexOf('hev1') !== -1 || lower.indexOf('hvc1') !== -1) {
-                                return false;
-                            }
-                        }
-                        return origIsSupported(mime);
-                    };
-                } catch (e) {}
-            }
         })();
     """.trimIndent()
 

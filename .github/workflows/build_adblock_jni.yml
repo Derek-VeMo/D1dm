@@ -1,0 +1,42 @@
+name: Build adblock-rust JNI libraries
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'native/adblock_jni/**'
+      - '.github/workflows/build_adblock_jni.yml'
+
+jobs:
+  build-android-jni:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r26d
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build libd1dm_adblock_jni.so
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          chmod +x native/adblock_jni/build_android.sh
+          ./native/adblock_jni/build_android.sh
+
+      - name: Upload JNI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: d1dm-adblock-jni-libs
+          path: app/src/main/jniLibs/**/*.so

@@ -12,6 +12,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.example.domain.model.AdBlockBackendKind
 import com.example.engine.browser.EngineRuleStats
 import com.example.engine.browser.FilterListId
 import com.example.engine.browser.FilterListState
@@ -24,6 +25,7 @@ fun FilterListsAndLicensesDialog(
     filterLists: List<FilterListState>,
     isUpdating: Boolean,
     engineRuleStats: EngineRuleStats,
+    activeBackend: AdBlockBackendKind = AdBlockBackendKind.KOTLIN_FALLBACK,
     onToggleList: (FilterListId, Boolean) -> Unit,
     onUpdateNow: () -> Unit,
     onDismiss: () -> Unit
@@ -76,7 +78,11 @@ fun FilterListsAndLicensesDialog(
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Text(
-                                text = "Motor Brave & uBO Shield Activo",
+                                text = if (activeBackend == AdBlockBackendKind.NATIVE_RUST) {
+                                    "Motor nativo adblock-rust activo"
+                                } else {
+                                    "Motor Kotlin activo (respaldo sin librería nativa)"
+                                },
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.primary
                             )

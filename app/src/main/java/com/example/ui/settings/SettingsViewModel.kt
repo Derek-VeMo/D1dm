@@ -6,10 +6,12 @@ import androidx.lifecycle.viewModelScope
 import com.example.core.storage.StorageCleanupManager
 import com.example.core.storage.StorageCleanupReport
 import com.example.data.repository.SettingsRepository
+import com.example.domain.model.AdBlockBackendKind
 import com.example.domain.model.AppSettings
 import com.example.domain.model.AppUpdateInfo
 import com.example.domain.model.AppUpdateState
 import com.example.domain.model.BlockingStrengthMode
+import com.example.domain.model.OmnibarPosition
 import com.example.domain.model.SearchEngineOption
 import com.example.domain.model.ThemeMode
 import com.example.engine.browser.AdBlocker
@@ -50,6 +52,9 @@ class SettingsViewModel(
 
     val engineRuleStats: StateFlow<EngineRuleStats> =
         adBlocker?.engineRuleStats ?: MutableStateFlow(EngineRuleStats()).asStateFlow()
+
+    val activeAdBlockBackend: StateFlow<AdBlockBackendKind> =
+        adBlocker?.activeBackend ?: MutableStateFlow(AdBlockBackendKind.KOTLIN_FALLBACK).asStateFlow()
 
     private val _isCleaningStorage = MutableStateFlow(false)
     val isCleaningStorage: StateFlow<Boolean> = _isCleaningStorage.asStateFlow()
@@ -116,6 +121,18 @@ class SettingsViewModel(
 
     fun setThemeMode(mode: ThemeMode) {
         viewModelScope.launch { settingsRepository.setThemeMode(mode) }
+    }
+
+    fun setOmnibarPosition(position: OmnibarPosition) {
+        viewModelScope.launch { settingsRepository.setOmnibarPosition(position) }
+    }
+
+    fun setIncognitoAllowMediaThirdPartyCookies(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setIncognitoAllowMediaThirdPartyCookies(enabled) }
+    }
+
+    fun setAutoDetectJsonMedia(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setAutoDetectJsonMedia(enabled) }
     }
 
     fun setGithubToken(token: String) {

@@ -69,15 +69,22 @@ class FilterListManager(
     val isUpdating: StateFlow<Boolean> = _isUpdating.asStateFlow()
 
     suspend fun initializeFromCache(customRules: List<String>? = null): Boolean = withContext(Dispatchers.IO) {
-        val (loadedStates, combinedRules, hasMissingEnabledCache) = ioMutex.withLock {
+        val nativeCache = File(baseDir, NativeAdBlockEngine.CACHE_VERSION_FILE)
+        val loadedStates = ioMutex.withLock {
             ensureDir()
-            val states = readMetadataLocked()
-            _listsState.value = states
-            val rules = loadEnabledRulesLocked(states)
-            val missing = states.any { it.enabled && !listFile(it.id).exists() }
-            Triple(states, rules, missing)
+            readMetadataLocked().also { _listsState.value = it }
         }
-        adBlocker.reloadFilterPacks(combinedRules, customRules)
+        val nativeReady = adBlocker.tryLoadNativeBinaryCache(nativeCache)
+        val (combinedRules, hasMissingEnabledCache) = ioMutex.withLock {
+            val rules = loadEnabledRulesLocked(loadedStates)
+            val missing = loadedStates.any { it.enabled && !listFile(it.id).exists() }
+            rules to missing
+        }
+        adBlocker.reloadFilterPacks(
+            packRules = combinedRules,
+            customRules = customRules,
+            nativeCacheFile = if (nativeReady) null else nativeCache
+        )
         loadedStates.any { it.enabled && it.ruleCount > 0 } && !hasMissingEnabledCache
     }
 
@@ -104,7 +111,10 @@ class FilterListManager(
             }
             loadEnabledRulesLocked(updated)
         }
-        adBlocker.reloadFilterPacks(rulesAfterToggle)
+        adBlocker.reloadFilterPacks(
+            packRules = rulesAfterToggle,
+            nativeCacheFile = File(baseDir, NativeAdBlockEngine.CACHE_VERSION_FILE)
+        )
         if (shouldDownload) {
             updateList(id)
         }
@@ -125,7 +135,10 @@ class FilterListManager(
                 val combined = ioMutex.withLock {
                     loadEnabledRulesLocked(_listsState.value)
                 }
-                adBlocker.reloadFilterPacks(combined)
+                adBlocker.reloadFilterPacks(
+                    packRules = combined,
+                    nativeCacheFile = File(baseDir, NativeAdBlockEngine.CACHE_VERSION_FILE)
+                )
             }
         } finally {
             _isUpdating.value = false
@@ -141,7 +154,10 @@ class FilterListManager(
                 val combined = ioMutex.withLock {
                     loadEnabledRulesLocked(_listsState.value)
                 }
-                adBlocker.reloadFilterPacks(combined)
+                adBlocker.reloadFilterPacks(
+                    packRules = combined,
+                    nativeCacheFile = File(baseDir, NativeAdBlockEngine.CACHE_VERSION_FILE)
+                )
             }
             outcome != null
         } finally {
@@ -370,7 +386,7 @@ class FilterListManager(
     }
 
     companion object {
-        const val DEFAULT_MAX_LINES_PER_LIST = 35_000
+        const val DEFAULT_MAX_LINES_PER_LIST = 150_000
         private const val METADATA_FILE = "metadata.json"
 
         private fun defaultStates(): List<FilterListState> = FilterListId.entries.map { id ->

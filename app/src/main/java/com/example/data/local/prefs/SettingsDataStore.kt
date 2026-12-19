@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.domain.model.AppSettings
 import com.example.domain.model.BlockingStrengthMode
+import com.example.domain.model.OmnibarPosition
 import com.example.domain.model.SearchEngineOption
 import com.example.domain.model.ThemeMode
 import kotlinx.coroutines.flow.Flow
@@ -33,6 +34,9 @@ class SettingsDataStore(private val context: Context) {
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val GITHUB_TOKEN = stringPreferencesKey("github_token")
         val CUSTOM_ADBLOCK_RULES = stringPreferencesKey("custom_adblock_rules")
+        val OMNIBAR_POSITION = stringPreferencesKey("omnibar_position")
+        val INCOGNITO_MEDIA_3P_COOKIES = booleanPreferencesKey("incognito_media_3p_cookies")
+        val AUTO_DETECT_JSON_MEDIA = booleanPreferencesKey("auto_detect_json_media")
     }
 
     val settings: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -47,7 +51,10 @@ class SettingsDataStore(private val context: Context) {
             blockingStrength = BlockingStrengthMode.fromId(prefs[Keys.BLOCKING_STRENGTH]),
             themeMode = ThemeMode.fromId(prefs[Keys.THEME_MODE]),
             githubToken = prefs[Keys.GITHUB_TOKEN].orEmpty(),
-            customAdBlockRules = prefs[Keys.CUSTOM_ADBLOCK_RULES].orEmpty()
+            customAdBlockRules = prefs[Keys.CUSTOM_ADBLOCK_RULES].orEmpty(),
+            omnibarPosition = OmnibarPosition.fromId(prefs[Keys.OMNIBAR_POSITION]),
+            incognitoAllowMediaThirdPartyCookies = prefs[Keys.INCOGNITO_MEDIA_3P_COOKIES] ?: true,
+            autoDetectJsonMedia = prefs[Keys.AUTO_DETECT_JSON_MEDIA] ?: true
         )
     }
 
@@ -93,5 +100,17 @@ class SettingsDataStore(private val context: Context) {
 
     suspend fun setCustomAdBlockRules(rules: String) {
         context.settingsDataStore.edit { it[Keys.CUSTOM_ADBLOCK_RULES] = rules }
+    }
+
+    suspend fun setOmnibarPosition(position: OmnibarPosition) {
+        context.settingsDataStore.edit { it[Keys.OMNIBAR_POSITION] = position.id }
+    }
+
+    suspend fun setIncognitoAllowMediaThirdPartyCookies(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.INCOGNITO_MEDIA_3P_COOKIES] = enabled }
+    }
+
+    suspend fun setAutoDetectJsonMedia(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.AUTO_DETECT_JSON_MEDIA] = enabled }
     }
 }

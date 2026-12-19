@@ -50,8 +50,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Surface
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
+import com.example.domain.model.AdBlockBackendKind
 import com.example.domain.model.AppUpdateState
 import com.example.domain.model.BlockingStrengthMode
+import com.example.domain.model.OmnibarPosition
 import com.example.domain.model.SearchEngineOption
 import com.example.domain.model.ThemeMode
 import com.example.ui.components.Formatters
@@ -84,6 +86,7 @@ fun SettingsScreen(
     val filterListsState by viewModel.filterListsState.collectAsStateWithLifecycle()
     val isUpdatingFilterLists by viewModel.isUpdatingFilterLists.collectAsStateWithLifecycle()
     val engineRuleStats by viewModel.engineRuleStats.collectAsStateWithLifecycle()
+    val activeBackend by viewModel.activeAdBlockBackend.collectAsStateWithLifecycle()
     val speedOptions = listOf(0, 256, 512, 1024, 2048, 5120)
 
     LazyColumn(
@@ -311,6 +314,24 @@ fun SettingsScreen(
                         )
                     }
                 }
+                HorizontalDivider()
+                Text(
+                    text = "Posición de la barra de direcciones",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OmnibarPosition.entries.forEach { pos ->
+                        FilterChip(
+                            selected = settings.omnibarPosition == pos,
+                            onClick = { viewModel.setOmnibarPosition(pos) },
+                            label = { Text(pos.displayName) },
+                            modifier = Modifier.testTag("omnibar_pos_chip_${pos.id}")
+                        )
+                    }
+                }
             }
         }
 
@@ -373,6 +394,46 @@ fun SettingsScreen(
                         checked = settings.blockPopups,
                         onCheckedChange = viewModel::setBlockPopups,
                         modifier = Modifier.testTag("settings_popups_switch")
+                    )
+                }
+                HorizontalDivider()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Cookies de video en incógnito", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Permite reproducir previews y streams CDN en modo privado (se borran al cerrar la pestaña)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = settings.incognitoAllowMediaThirdPartyCookies,
+                        onCheckedChange = viewModel::setIncognitoAllowMediaThirdPartyCookies,
+                        modifier = Modifier.testTag("settings_incognito_media_cookies_switch")
+                    )
+                }
+                HorizontalDivider()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Extractor JSON de video (HLS/DASH/MP4)", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Detecta todas las calidades en reproductores modernos con blob/MSE",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = settings.autoDetectJsonMedia,
+                        onCheckedChange = viewModel::setAutoDetectJsonMedia,
+                        modifier = Modifier.testTag("settings_json_media_switch")
                     )
                 }
                 HorizontalDivider()
@@ -496,8 +557,13 @@ fun SettingsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Listas de filtros y licencias", style = MaterialTheme.typography.bodyMedium)
+                        val engineName = if (activeBackend == AdBlockBackendKind.NATIVE_RUST) {
+                            "Nativo adblock-rust"
+                        } else {
+                            "Respaldo Kotlin"
+                        }
                         Text(
-                            text = "Motor activo: ${engineRuleStats.networkRules} red • ${engineRuleStats.cosmeticRules} cosméticas • ${engineRuleStats.scriptletRules} scriptlets",
+                            text = "$engineName • ${engineRuleStats.networkRules} red • ${engineRuleStats.cosmeticRules} cosméticas • ${engineRuleStats.scriptletRules} scriptlets",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -515,6 +581,7 @@ fun SettingsScreen(
                         filterLists = filterListsState,
                         isUpdating = isUpdatingFilterLists,
                         engineRuleStats = engineRuleStats,
+                        activeBackend = activeBackend,
                         onToggleList = { id, enabled -> viewModel.toggleFilterList(id, enabled) },
                         onUpdateNow = viewModel::updateFilterListsNow,
                         onDismiss = { showFilterListsDialog = false }

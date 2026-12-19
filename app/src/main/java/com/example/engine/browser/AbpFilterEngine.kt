@@ -288,6 +288,7 @@ class AbpFilterEngine {
 
     private val logDequesByTab = ConcurrentHashMap<String, ArrayDeque<BlockedRequestLogEntry>>()
     private val statsMutableByTab = ConcurrentHashMap<String, TabShieldStats>()
+    private val lastTelemetryEmitByTab = ConcurrentHashMap<String, Long>()
 
     @Volatile
     private var currentListRules: List<String> = emptyList()
@@ -435,6 +436,7 @@ class AbpFilterEngine {
     fun clearTab(tabId: String) {
         logDequesByTab.remove(tabId)
         statsMutableByTab.remove(tabId)
+        lastTelemetryEmitByTab.remove(tabId)
         _logsByTab.update { it - tabId }
         _statsByTab.update { it - tabId }
         _incognitoPausedByTab.update { it - tabId }
@@ -445,13 +447,31 @@ class AbpFilterEngine {
         _logsByTab.update { it - tabId }
     }
 
+    /**
+     * Publishes any buffered blocked-request logs and stats for [tabId] immediately
+     * (used when the user opens the Shield Console sheet).
+     */
+    fun flushTabTelemetry(tabId: String) {
+        if (tabId.isBlank()) return
+        val deque = logDequesByTab[tabId]
+        if (deque != null) {
+            val snapshot = synchronized(deque) { deque.toList() }
+            _logsByTab.update { current -> current + (tabId to snapshot) }
+        }
+        statsMutableByTab[tabId]?.let { stats ->
+            _statsByTab.update { current -> current + (tabId to stats) }
+        }
+        lastTelemetryEmitByTab[tabId] = System.currentTimeMillis()
+    }
+
     fun recordCustomEvent(
         tabId: String,
         pageHost: String?,
         requestUrl: String,
         resourceType: RequestResourceType,
         matchedRule: String,
-        category: BlockCategory
+        category: BlockCategory,
+        immediateEmit: Boolean = true
     ) {
         if (tabId.isBlank()) return
         val cleanHost = normalizeHost(pageHost).orEmpty()
@@ -466,14 +486,12 @@ class AbpFilterEngine {
             category = category
         )
         val deque = logDequesByTab.computeIfAbsent(tabId) { ArrayDeque(MAX_LOGS_PER_TAB + 2) }
-        val logSnapshot = synchronized(deque) {
+        synchronized(deque) {
             deque.addFirst(entry)
             while (deque.size > MAX_LOGS_PER_TAB) {
                 deque.removeLast()
             }
-            deque.toList()
         }
-        _logsByTab.update { current -> current + (tabId to logSnapshot) }
 
         val nextStats = statsMutableByTab.compute(tabId) { _, prev ->
             val base = prev ?: TabShieldStats()
@@ -483,7 +501,16 @@ class AbpFilterEngine {
                 else -> base.copy(blockedAds = base.blockedAds + 1)
             }
         }!!
-        _statsByTab.update { current -> current + (tabId to nextStats) }
+
+        val now = entry.timestampMs
+        val lastEmit = lastTelemetryEmitByTab[tabId] ?: 0L
+        val shouldEmit = immediateEmit || nextStats.totalBlocked <= 8 || (now - lastEmit) >= TELEMETRY_THROTTLE_MS
+        if (shouldEmit) {
+            lastTelemetryEmitByTab[tabId] = now
+            val logSnapshot = synchronized(deque) { deque.toList() }
+            _logsByTab.update { current -> current + (tabId to logSnapshot) }
+            _statsByTab.update { current -> current + (tabId to nextStats) }
+        }
     }
 
     fun evaluateRequest(
@@ -865,7 +892,14 @@ class AbpFilterEngine {
     private fun cacheDecision(idx: RuleIndex, key: String, decision: AdBlockDecision) {
         val cache = idx.decisionCache
         if (cache.size > MAX_DECISION_CACHE_SIZE) {
-            cache.clear()
+            // Evict ~25% of entries instead of wiping the entire hot working set
+            var toRemove = MAX_DECISION_CACHE_SIZE / 4
+            val iter = cache.keys.iterator()
+            while (toRemove > 0 && iter.hasNext()) {
+                iter.next()
+                iter.remove()
+                toRemove--
+            }
         }
         cache[key] = decision
     }
@@ -1593,7 +1627,10 @@ class AbpFilterEngine {
 
     private fun isSameSite(hostA: String, hostB: String): Boolean {
         if (hostA == hostB) return true
-        return hostMatchesDomain(hostA, hostB) || hostMatchesDomain(hostB, hostA)
+        if (hostMatchesDomain(hostA, hostB) || hostMatchesDomain(hostB, hostA)) return true
+        val regA = getRegistrableDomain(hostA)
+        val regB = getRegistrableDomain(hostB)
+        return regA != null && regA == regB
     }
 
     private fun hostMatchesDomain(host: String, domain: String): Boolean {
@@ -1639,10 +1676,38 @@ class AbpFilterEngine {
     }
 
     companion object {
-        private const val MAX_LOGS_PER_TAB = 120
-        private const val MAX_DECISION_CACHE_SIZE = 4096
-        private const val MAX_HOST_CACHE_SIZE = 512
-        private const val MAX_GENERIC_COSMETICS = 500
+        private const val MAX_LOGS_PER_TAB = 160
+        private const val TELEMETRY_THROTTLE_MS = 180L
+        private const val MAX_DECISION_CACHE_SIZE = 8192
+        private const val MAX_HOST_CACHE_SIZE = 1024
+        private const val MAX_GENERIC_COSMETICS = 600
+
+        private val MULTI_PART_PUBLIC_SUFFIXES = hashSetOf(
+            "co.uk", "org.uk", "ac.uk", "gov.uk",
+            "com.mx", "org.mx", "gob.mx", "edu.mx",
+            "com.ar", "org.ar", "gov.ar", "com.br", "org.br",
+            "com.es", "org.es", "gob.es", "com.co", "com.cl", "com.pe",
+            "co.jp", "ne.jp", "or.jp", "com.au", "net.au", "org.au",
+            "co.nz", "co.in", "co.za", "co.kr", "com.tw", "com.hk", "com.sg"
+        )
+
+        /**
+         * Lightweight eTLD+1 registrable domain extractor covering common multi-part ccTLDs
+         * so subdomains sharing a real root site (e.g. cdn.site.com + www.site.com) stay
+         * first-party while unrelated domains under .co.uk/.com.mx remain third-party.
+         */
+        fun getRegistrableDomain(host: String?): String? {
+            val clean = normalizeHost(host) ?: return null
+            if (clean.isEmpty() || clean.all { it.isDigit() || it == '.' }) return clean
+            val parts = clean.split('.')
+            if (parts.size <= 2) return clean
+            val lastTwo = "${parts[parts.size - 2]}.${parts[parts.size - 1]}"
+            return if (lastTwo in MULTI_PART_PUBLIC_SUFFIXES && parts.size >= 3) {
+                "${parts[parts.size - 3]}.$lastTwo"
+            } else {
+                lastTwo
+            }
+        }
 
         private val NOISE_TOKENS = hashSetOf(
             "http", "https", "www", "com", "net", "org", "html", "htm", "php", "asp", "aspx", "jsp"

@@ -80,11 +80,14 @@ import androidx.compose.ui.text.input.KeyboardType
 import com.example.engine.browser.BlockCategory
 import com.example.engine.browser.BlockedRequestLogEntry
 import com.example.engine.browser.TabShieldStats
+import com.example.domain.model.AdBlockBackendKind
+import com.example.domain.model.BlockingStrengthMode
 import com.example.domain.model.BookmarkItem
 import com.example.domain.model.BrowserTab
 import com.example.domain.model.DownloadContainer
 import com.example.domain.model.HistoryItem
 import com.example.domain.model.MediaCandidate
+import com.example.domain.model.MediaDetectionSource
 import com.example.domain.model.StreamFormat
 import com.example.domain.model.StreamVariant
 import com.example.domain.model.SubtitleTrack
@@ -410,6 +413,7 @@ fun MediaDetectorSheet(
     probingUrl: String?,
     youTubeState: YouTubeUiState = YouTubeUiState.Idle,
     onRetryYouTube: () -> Unit = {},
+    onRescanMedia: () -> Unit = {},
     onProbeCandidate: (MediaCandidate) -> Unit,
     onDownloadCandidate: (
         MediaCandidate,
@@ -433,6 +437,7 @@ fun MediaDetectorSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -443,8 +448,21 @@ fun MediaDetectorSheet(
             ) {
                 Text(
                     text = "Multimedia detectada",
-                    style = MaterialTheme.typography.titleLarge
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.weight(1f)
                 )
+                IconButton(
+                    onClick = onRescanMedia,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("rescan_media_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = "Volver a escanear la página",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
                 if (candidates.isNotEmpty()) {
                     TextButton(
                         onClick = {
@@ -461,7 +479,7 @@ fun MediaDetectorSheet(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(4.dp))
-                        Text("Limpiar lista")
+                        Text("Limpiar")
                     }
                 }
             }
@@ -605,13 +623,30 @@ fun MediaDetectorSheet(
 
             if (displayed.isEmpty()) {
                 if (youTubeState is YouTubeUiState.Idle || youTubeState is YouTubeUiState.Ready) {
-                    EmptySheetMessage(
-                        if (shortList.isNotEmpty()) {
-                            "Solo se detectaron clips cortos o bucles tipo GIF. Activa \"Clips / GIF\" arriba si deseas verlos, o reproduce el video principal."
-                        } else {
-                            "Reproduce un video o audio en la página para detectarlo automáticamente."
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        EmptySheetMessage(
+                            if (shortList.isNotEmpty()) {
+                                "Solo se detectaron clips cortos o previews. Activa \"Clips / GIF\" arriba para verlos o pulsa volver a escanear tras reproducir el video principal."
+                            } else {
+                                "Inicia la reproducción del video o pulsa volver a escanear para buscar manifiestos HLS, DASH o MP4."
+                            }
+                        )
+                        OutlinedButton(
+                            onClick = onRescanMedia,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.height(48.dp)
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Volver a escanear página")
                         }
-                    )
+                    }
                 } else {
                     Spacer(Modifier.height(12.dp))
                 }
@@ -641,28 +676,50 @@ fun MediaDetectorSheet(
                                 modifier = Modifier.padding(14.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                if (item.isPlaying) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (item.isPlaying) {
+                                        Surface(
+                                            shape = MaterialTheme.shapes.small,
+                                            color = MaterialTheme.colorScheme.secondary,
+                                            contentColor = MaterialTheme.colorScheme.onSecondary
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.PlayArrow,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                                Text(
+                                                    text = if (item.id.contains("_yt_")) "YOUTUBE DETECTADO" else "REPRODUCIENDO",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                        }
+                                    }
                                     Surface(
                                         shape = MaterialTheme.shapes.small,
-                                        color = MaterialTheme.colorScheme.secondary,
-                                        contentColor = MaterialTheme.colorScheme.onSecondary
+                                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f)
                                     ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.PlayArrow,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(14.dp)
-                                            )
-                                            Text(
-                                                text = if (item.id.contains("_yt_")) "YOUTUBE DETECTADO" else "REPRODUCIENDO AHORA",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        }
+                                        Text(
+                                            text = when (item.source) {
+                                                MediaDetectionSource.YOUTUBE_EXTRACTOR -> "YouTube"
+                                                MediaDetectionSource.JSON_EXTRACTOR -> "JSON"
+                                                MediaDetectionSource.PLAYER_HOOK -> "Reproductor"
+                                                MediaDetectionSource.NETWORK -> "Red"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
                                     }
                                 }
 
@@ -1019,9 +1076,12 @@ fun ShieldConsoleSheet(
     currentHost: String?,
     isDomainPaused: Boolean,
     isIncognito: Boolean,
+    activeBackend: AdBlockBackendKind = AdBlockBackendKind.KOTLIN_FALLBACK,
+    blockingStrength: BlockingStrengthMode = BlockingStrengthMode.EASY,
     tabStats: TabShieldStats,
     logs: List<BlockedRequestLogEntry>,
     onToggleDomainPause: () -> Unit,
+    onSelectBlockingStrength: (BlockingStrengthMode) -> Unit = {},
     onClearLogs: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -1056,14 +1116,14 @@ fun ShieldConsoleSheet(
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Escudo D1dm & Consola",
+                        text = "Escudo D1dm",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
                         text = buildString {
                             append(currentHost ?: "Navegación")
-                            if (isIncognito) append(" • Sesión privada aislada")
+                            if (isIncognito) append(" • Sesión privada")
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1071,10 +1131,36 @@ fun ShieldConsoleSheet(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (activeBackend == AdBlockBackendKind.NATIVE_RUST) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    }
+                ) {
+                    Text(
+                        text = if (activeBackend == AdBlockBackendKind.NATIVE_RUST) {
+                            "adblock-rust"
+                        } else {
+                            "Kotlin"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (activeBackend == AdBlockBackendKind.NATIVE_RUST) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
                 if (logs.isNotEmpty()) {
                     TextButton(
                         onClick = onClearLogs,
-                        modifier = Modifier.testTag("shield_clear_logs_button")
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("shield_clear_logs_button")
                     ) {
                         Text("Limpiar")
                     }
@@ -1143,6 +1229,21 @@ fun ShieldConsoleSheet(
                     count = tabStats.strippedParams,
                     modifier = Modifier.weight(1f)
                 )
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                BlockingStrengthMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = blockingStrength == mode,
+                        onClick = { onSelectBlockingStrength(mode) },
+                        label = { Text(mode.displayName) },
+                        modifier = Modifier.testTag("shield_strength_${mode.id}")
+                    )
+                }
             }
 
             FlowRow(

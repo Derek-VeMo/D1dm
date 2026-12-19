@@ -9,12 +9,15 @@ import com.example.data.repository.BrowserRepository
 import com.example.data.repository.DownloadRepository
 import com.example.data.repository.PasswordRepository
 import com.example.data.repository.SettingsRepository
+import com.example.domain.model.AdBlockBackendKind
 import com.example.domain.model.AppSettings
+import com.example.domain.model.BlockingStrengthMode
 import com.example.domain.model.BookmarkItem
 import com.example.domain.model.BrowserTab
 import com.example.domain.model.DownloadContainer
 import com.example.domain.model.HistoryItem
 import com.example.domain.model.MediaCandidate
+import com.example.domain.model.OmnibarPosition
 import com.example.domain.model.PasswordItem
 import com.example.domain.model.StreamFormat
 import com.example.domain.model.StreamVariant
@@ -22,6 +25,7 @@ import com.example.domain.model.SubtitleTrack
 import com.example.engine.browser.AdBlocker
 import com.example.engine.browser.BlockedRequestLogEntry
 import com.example.engine.browser.MediaSniffer
+import com.example.engine.browser.PageMediaExtractor
 import com.example.engine.browser.TabShieldStats
 import com.example.engine.download.SegmentedDownloader
 import com.example.engine.media.HlsDashDownloader
@@ -70,6 +74,12 @@ sealed interface YouTubeUiState {
 data class AdBlockStats(
     val blockedAds: Int = 0,
     val blockedPopups: Int = 0
+)
+
+data class WebPageError(
+    val url: String,
+    val errorCode: Int,
+    val description: String
 )
 
 data class BrowserUiState(
@@ -152,6 +162,20 @@ class BrowserViewModel(
     private val _pendingSaveCredential = MutableStateFlow<PendingSaveCredential?>(null)
     val pendingSaveCredential: StateFlow<PendingSaveCredential?> = _pendingSaveCredential
 
+    private val _pageErrorsByTab = MutableStateFlow<Map<String, WebPageError>>(emptyMap())
+    val activePageError: StateFlow<WebPageError?> = combine(
+        _activeTabId,
+        _pageErrorsByTab
+    ) { activeId, map ->
+        map[activeId]
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = null
+    )
+
+    val activeAdBlockBackend: StateFlow<AdBlockBackendKind> = adBlocker.activeBackend
+
     private val lastExtractedYouTubeByTab = mutableMapOf<String, String>()
     private val activeExtractVideoIdByTab = mutableMapOf<String, String>()
     private val ytExtractJobsByTab = mutableMapOf<String, Job>()
@@ -163,6 +187,14 @@ class BrowserViewModel(
 
     @Volatile
     var blockPopupsFlag: Boolean = true
+        private set
+
+    @Volatile
+    var incognitoMedia3pCookiesFlag: Boolean = true
+        private set
+
+    @Volatile
+    var autoDetectJsonMediaFlag: Boolean = true
         private set
 
     @Volatile
@@ -246,6 +278,8 @@ class BrowserViewModel(
 
         adBlockEnabledFlag = settings.adBlockEnabled
         blockPopupsFlag = settings.blockPopups
+        incognitoMedia3pCookiesFlag = settings.incognitoAllowMediaThirdPartyCookies
+        autoDetectJsonMediaFlag = settings.autoDetectJsonMedia
 
         BrowserUiState(
             tabs = tabs,
@@ -266,6 +300,8 @@ class BrowserViewModel(
             settingsRepository.settings.collect { settings ->
                 adBlockEnabledFlag = settings.adBlockEnabled
                 blockPopupsFlag = settings.blockPopups
+                incognitoMedia3pCookiesFlag = settings.incognitoAllowMediaThirdPartyCookies
+                autoDetectJsonMediaFlag = settings.autoDetectJsonMedia
                 searchTemplate = settings.searchEngine.searchTemplate
                 adBlocker.abpEngine.blockingStrength = settings.blockingStrength
             }
@@ -395,6 +431,7 @@ class BrowserViewModel(
         ytSnapshotsByTab.remove(tabId)
         _youTubeStateByTab.update { it - tabId }
         _autofillByTab.update { it - tabId }
+        _pageErrorsByTab.update { it - tabId }
         onWebViewCleanup(tabId, closing.isIncognito)
 
         val closedIndex = currentList.indexOfFirst { it.id == tabId }
@@ -441,6 +478,7 @@ class BrowserViewModel(
         lastExtractedYouTubeByTab.remove(tabId)
         ytSnapshotsByTab.remove(tabId)
         _autofillByTab.update { it - tabId }
+        _pageErrorsByTab.update { it - tabId }
         _tabs.update { list ->
             list.map {
                 if (it.id == tabId) it.copy(url = url, isLoading = url != HOME_URL) else it
@@ -761,6 +799,47 @@ class BrowserViewModel(
         val active = uiState.value.activeTab ?: return false
         val host = AdBlocker.extractHostLower(active.url) ?: return false
         return adBlocker.toggleDomainPause(host, tabId = active.id, isIncognito = active.isIncognito)
+    }
+
+    fun onPageError(tabId: String, url: String, errorCode: Int, description: String) {
+        _pageErrorsByTab.update { it + (tabId to WebPageError(url, errorCode, description)) }
+    }
+
+    fun clearPageError(tabId: String = _activeTabId.value) {
+        if (tabId.isNotBlank()) {
+            _pageErrorsByTab.update { it - tabId }
+        }
+    }
+
+    fun onJsonMediaPayload(tabId: String, pageUrl: String, pageTitle: String, payload: String) {
+        if (!autoDetectJsonMediaFlag || payload.isBlank()) return
+        viewModelScope.launch(Dispatchers.Default) {
+            val extracted = PageMediaExtractor.extractFromPayload(
+                tabId = tabId,
+                pageUrl = pageUrl,
+                pageTitle = pageTitle,
+                rawPayload = payload
+            )
+            if (extracted.isNotEmpty()) {
+                mediaSniffer.registerExtractedCandidates(tabId, extracted)
+            }
+        }
+    }
+
+    fun flushShieldTelemetry() {
+        val tabId = _activeTabId.value
+        if (tabId.isNotBlank()) {
+            adBlocker.flushTabTelemetry(tabId)
+        }
+    }
+
+    fun setBlockingStrength(mode: BlockingStrengthMode) {
+        adBlocker.abpEngine.blockingStrength = mode
+        viewModelScope.launch { settingsRepository.setBlockingStrength(mode) }
+    }
+
+    fun setOmnibarPosition(position: OmnibarPosition) {
+        viewModelScope.launch { settingsRepository.setOmnibarPosition(position) }
     }
 
     fun clearActiveTabShieldLogs() {
