@@ -44,7 +44,9 @@ class NativeAdBlockEngine : AdBlockNativeBackend {
         }
 
     override fun loadFromCache(cacheFile: File): Boolean {
-        if (!isAvailable || !cacheFile.exists() || cacheFile.length() == 0L) return false
+        if (!isAvailable || !cacheFile.exists()) return false
+        val fileLen = cacheFile.length()
+        if (fileLen <= 0L || fileLen > MAX_CACHE_FILE_BYTES) return false
         return runCatching {
             val bytes = cacheFile.readBytes()
             val ptr = nativeDeserialize(bytes)
@@ -57,13 +59,22 @@ class NativeAdBlockEngine : AdBlockNativeBackend {
     override fun compileAndCache(rawRules: List<String>, cacheFile: File?): Boolean {
         if (!isAvailable) return false
         return runCatching {
-            val joined = rawRules.joinToString("\n")
+            val joined = buildString(minOf(rawRules.size * 32, 4 * 1024 * 1024)) {
+                var first = true
+                for (line in rawRules) {
+                    if (line.isBlank()) continue
+                    if (!first) append('\n')
+                    append(line)
+                    first = false
+                }
+            }
+            if (joined.isEmpty()) return@runCatching false
             val ptr = nativeCreateFromRules(joined)
             if (ptr == 0L) return@runCatching false
             if (cacheFile != null) {
                 runCatching {
                     val serialized = nativeSerialize(ptr)
-                    if (serialized != null && serialized.isNotEmpty()) {
+                    if (serialized != null && serialized.isNotEmpty() && serialized.size <= MAX_CACHE_FILE_BYTES) {
                         cacheFile.parentFile?.mkdirs()
                         val tmp = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
                         tmp.writeBytes(serialized)
@@ -98,39 +109,61 @@ class NativeAdBlockEngine : AdBlockNativeBackend {
             RequestResourceType.POPUP -> "popup"
             RequestResourceType.OTHER -> "other"
         }
-        return lock.read {
-            val ptr = enginePtr
-            if (ptr == 0L) return@read null
-            val matched = nativeCheckNetworkRequest(ptr, requestUrl, sourceUrl, typeName)
-            if (!matched) {
-                null
-            } else {
-                AdBlockDecision(
-                    blocked = true,
-                    matchedRule = "[adblock-rust] $typeName",
-                    category = when (resourceType) {
-                        RequestResourceType.POPUP -> BlockCategory.POPUP_REDIRECT
-                        RequestResourceType.PING -> BlockCategory.TRACKER
-                        else -> BlockCategory.AD
-                    }
-                )
+        return try {
+            lock.read {
+                val ptr = enginePtr
+                if (ptr == 0L) return@read null
+                val matched = nativeCheckNetworkRequest(ptr, requestUrl, sourceUrl, typeName)
+                if (!matched) {
+                    null
+                } else {
+                    AdBlockDecision(
+                        blocked = true,
+                        matchedRule = "[adblock-rust] $typeName",
+                        category = when (resourceType) {
+                            RequestResourceType.POPUP -> BlockCategory.POPUP_REDIRECT
+                            RequestResourceType.PING -> BlockCategory.TRACKER
+                            else -> BlockCategory.AD
+                        }
+                    )
+                }
             }
+        } catch (_: Throwable) {
+            null
         }
     }
 
     override fun getCosmeticCss(pageUrl: String): String? {
         if (!isAvailable) return null
-        return lock.read {
-            val ptr = enginePtr
-            if (ptr == 0L) null else nativeGetCosmeticCss(ptr, pageUrl)?.takeIf { it.isNotBlank() }
+        return try {
+            lock.read {
+                val ptr = enginePtr
+                if (ptr == 0L) {
+                    null
+                } else {
+                    nativeGetCosmeticCss(ptr, pageUrl)
+                        ?.takeIf { it.isNotBlank() && it.length <= MAX_COSMETIC_CSS_CHARS }
+                }
+            }
+        } catch (_: Throwable) {
+            null
         }
     }
 
     override fun getScriptletJs(pageUrl: String): String? {
         if (!isAvailable) return null
-        return lock.read {
-            val ptr = enginePtr
-            if (ptr == 0L) null else nativeGetScriptletJs(ptr, pageUrl)?.takeIf { it.isNotBlank() }
+        return try {
+            lock.read {
+                val ptr = enginePtr
+                if (ptr == 0L) {
+                    null
+                } else {
+                    nativeGetScriptletJs(ptr, pageUrl)
+                        ?.takeIf { it.isNotBlank() && it.length <= MAX_SCRIPTLET_JS_CHARS }
+                }
+            }
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -165,6 +198,9 @@ class NativeAdBlockEngine : AdBlockNativeBackend {
     companion object {
         const val CACHE_VERSION_FILE = "adblock_rust_engine_v1.dat"
         private const val LIB_NAME = "d1dm_adblock_jni"
+        private const val MAX_CACHE_FILE_BYTES = 64L * 1024L * 1024L
+        private const val MAX_COSMETIC_CSS_CHARS = 256 * 1024
+        private const val MAX_SCRIPTLET_JS_CHARS = 256 * 1024
 
         val nativeLibraryLoaded: Boolean = try {
             System.loadLibrary(LIB_NAME)

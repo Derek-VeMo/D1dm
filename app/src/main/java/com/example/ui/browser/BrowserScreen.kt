@@ -164,8 +164,9 @@ fun BrowserScreen(
                     .weight(1f)
                     .fillMaxWidth()
             ) {
+                val currentPageError = activePageError
                 when {
-                    isHome -> {
+                    isHome || activeTab == null -> {
                         val bookmarks by viewModel.bookmarks.collectAsStateWithLifecycle()
                         val adStats by viewModel.adStats.collectAsStateWithLifecycle()
                         MinimalStartPage(
@@ -180,42 +181,42 @@ fun BrowserScreen(
                             onOpenBookmark = { url -> activeTab?.let { viewModel.navigateTabTo(it.id, url) } }
                         )
                     }
-                    activePageError != null -> {
-                        val err = activePageError!!
+                    currentPageError != null -> {
+                        val tab = activeTab
                         WebErrorRecoveryView(
-                            error = err,
+                            error = currentPageError,
                             isDomainPaused = isCurrentDomainPaused,
                             onRetry = {
-                                val tabId = activeTab?.id ?: return@WebErrorRecoveryView
-                                viewModel.clearPageError(tabId)
-                                val wv = webViewPool.get(tabId)
-                                if (wv != null && err.url.isNotBlank()) {
-                                    wv.loadUrl(err.url)
-                                } else {
-                                    wv?.reload()
+                                viewModel.clearPageError(tab.id)
+                                val wv = webViewPool.get(tab.id)
+                                if (wv != null && currentPageError.url.isNotBlank()) {
+                                    wv.loadUrl(currentPageError.url)
+                                } else if (wv != null) {
+                                    wv.reload()
+                                } else if (currentPageError.url.isNotBlank() && currentPageError.url != tab.url) {
+                                    viewModel.navigateTabTo(tab.id, currentPageError.url)
                                 }
                             },
                             onPauseShieldAndReload = {
-                                val tabId = activeTab?.id ?: return@WebErrorRecoveryView
                                 viewModel.toggleDomainPauseForActiveTab()
-                                viewModel.clearPageError(tabId)
-                                val wv = webViewPool.get(tabId)
-                                if (wv != null && err.url.isNotBlank()) {
-                                    wv.loadUrl(err.url)
-                                } else {
-                                    wv?.reload()
+                                viewModel.clearPageError(tab.id)
+                                val wv = webViewPool.get(tab.id)
+                                if (wv != null && currentPageError.url.isNotBlank()) {
+                                    wv.loadUrl(currentPageError.url)
+                                } else if (wv != null) {
+                                    wv.reload()
+                                } else if (currentPageError.url.isNotBlank() && currentPageError.url != tab.url) {
+                                    viewModel.navigateTabTo(tab.id, currentPageError.url)
                                 }
                             },
                             onGoHome = {
-                                activeTab?.let {
-                                    viewModel.clearPageError(it.id)
-                                    viewModel.navigateTabTo(it.id, BrowserViewModel.HOME_URL)
-                                }
+                                viewModel.clearPageError(tab.id)
+                                viewModel.navigateTabTo(tab.id, BrowserViewModel.HOME_URL)
                             }
                         )
                     }
                     else -> {
-                        val tab = activeTab!!
+                        val tab = activeTab
                         key(tab.id) {
                             val stableInitialUrl = remember(tab.id) { tab.url }
                             keyedWebViewContainer(

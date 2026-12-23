@@ -633,7 +633,9 @@ class AdBlocker(
     fun reloadRules(extraRules: List<String>) {
         abpEngine.reloadRules(extraRules)
         if (nativeBackend.isAvailable) {
-            nativeBackend.compileAndCache(extraRules, null)
+            val packRules = abpEngine.getListRulesSnapshot()
+            val merged = if (packRules.isEmpty()) extraRules else packRules + extraRules
+            nativeBackend.compileAndCache(merged, null)
             _activeBackend.value = nativeBackend.backendKind
         }
     }
@@ -641,10 +643,11 @@ class AdBlocker(
     fun reloadFilterPacks(
         packRules: List<String>,
         customRules: List<String>? = null,
-        nativeCacheFile: File? = null
+        nativeCacheFile: File? = null,
+        compileNative: Boolean = true
     ) {
         abpEngine.reloadFilterPacks(packRules, customRules)
-        if (nativeBackend.isAvailable) {
+        if (compileNative && nativeBackend.isAvailable) {
             val merged = if (customRules.isNullOrEmpty()) packRules else packRules + customRules
             nativeBackend.compileAndCache(merged, nativeCacheFile)
             _activeBackend.value = nativeBackend.backendKind

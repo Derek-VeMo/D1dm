@@ -17,9 +17,12 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
+import android.os.Build
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebViewClient
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.example.engine.browser.AdBlockDecision
 import com.example.engine.browser.AdBlocker
 import com.example.engine.browser.JsBridgeScripts
 import com.example.engine.browser.MediaSniffer
@@ -118,16 +121,22 @@ class WebViewPool(
             ServiceWorkerController.getInstance().setServiceWorkerClient(
                 object : ServiceWorkerClient() {
                     override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
-                        val reqUrl = request.url?.toString() ?: return null
-                        val headers = request.requestHeaders
-                        val resType = inferResourceType(request, reqUrl, headers)
-                        val decision = runCatching { adBlocker.evaluateRequest(reqUrl, null, resType) }.getOrDefault(AdBlockDecision(blocked = false))
-                        if (decision.blocked) {
-                            onAdBlocked()
-                            val accept = headers["Accept"]
-                            return adBlocker.emptyBlockedResponse(resType, accept)
+                        return try {
+                            val reqUrl = request.url?.toString() ?: return null
+                            val headers = request.requestHeaders ?: emptyMap()
+                            val resType = inferResourceType(request, reqUrl, headers)
+                            val decision = runCatching {
+                                adBlocker.evaluateRequest(reqUrl, null, resType)
+                            }.getOrDefault(AdBlockDecision(blocked = false))
+                            if (decision.blocked) {
+                                onAdBlocked()
+                                val accept = findHeaderValue(headers, "Accept")
+                                return adBlocker.emptyBlockedResponse(resType, accept)
+                            }
+                            null
+                        } catch (_: Throwable) {
+                            null
                         }
-                        return null
                     }
                 }
             )
@@ -190,15 +199,17 @@ class WebViewPool(
                 cacheMode = WebSettings.LOAD_DEFAULT
             }
 
-            val cookieManager = CookieManager.getInstance()
-            if (!cookiePolicyInitialized) {
-                cookieManager.setAcceptCookie(true)
-                cookiePolicyInitialized = true
+            runCatching {
+                val cookieManager = CookieManager.getInstance()
+                if (!cookiePolicyInitialized) {
+                    cookieManager.setAcceptCookie(true)
+                    cookiePolicyInitialized = true
+                }
+                cookieManager.setAcceptThirdPartyCookies(
+                    this,
+                    if (isIncognito) isIncognitoThirdPartyCookiesAllowed() else true
+                )
             }
-            cookieManager.setAcceptThirdPartyCookies(
-                this,
-                if (isIncognito) isIncognitoThirdPartyCookiesAllowed() else true
-            )
 
             addJavascriptInterface(
                 object {
@@ -257,10 +268,12 @@ class WebViewPool(
 
                     @JavascriptInterface
                     fun onJsonMediaPayload(payload: String) {
-                        if (!isAutoDetectJsonMediaEnabled() || payload.isBlank()) return
-                        val latestUrl = currentPageUrl.get()
-                        val latestTitle = currentPageTitle.get()
-                        onJsonMediaPayload(tabId, latestUrl, latestTitle, payload)
+                        runCatching {
+                            if (!isAutoDetectJsonMediaEnabled() || payload.isBlank()) return
+                            val latestUrl = currentPageUrl.get()
+                            val latestTitle = currentPageTitle.get()
+                            onJsonMediaPayload(tabId, latestUrl, latestTitle, payload)
+                        }
                     }
                 },
                 JsBridgeScripts.BRIDGE_NAME
@@ -298,43 +311,63 @@ class WebViewPool(
                 object {
                     @JavascriptInterface
                     fun shouldBlockAds(frameHost: String?): Boolean {
-                        if (!isAdBlockEnabled()) return false
-                        val resolvedPage = currentPageHost.get().ifBlank { frameHost.orEmpty() }
-                        return !adBlocker.isDomainPaused(resolvedPage, tabId, isIncognito)
+                        return try {
+                            if (!isAdBlockEnabled()) return false
+                            val resolvedPage = currentPageHost.get().ifBlank { frameHost.orEmpty() }
+                            !adBlocker.isDomainPaused(resolvedPage, tabId, isIncognito)
+                        } catch (_: Throwable) {
+                            false
+                        }
                     }
 
                     @JavascriptInterface
                     fun shouldBlockPopups(frameHost: String?): Boolean {
-                        if (!isPopupBlockEnabled()) return false
-                        val resolvedPage = currentPageHost.get().ifBlank { frameHost.orEmpty() }
-                        return !adBlocker.isDomainPaused(resolvedPage, tabId, isIncognito)
+                        return try {
+                            if (!isPopupBlockEnabled()) return false
+                            val resolvedPage = currentPageHost.get().ifBlank { frameHost.orEmpty() }
+                            !adBlocker.isDomainPaused(resolvedPage, tabId, isIncognito)
+                        } catch (_: Throwable) {
+                            false
+                        }
                     }
 
                     @JavascriptInterface
                     fun getCosmeticCss(frameHost: String?): String {
-                        if (!isAdBlockEnabled()) return ""
-                        val pageHost = currentPageHost.get().ifBlank { frameHost.orEmpty() }
-                        if (adBlocker.isDomainPaused(pageHost, tabId, isIncognito)) return ""
-                        val targetHost = frameHost?.takeIf { it.isNotBlank() } ?: pageHost
-                        return adBlocker.getCosmeticCssForHost(targetHost, tabId, isIncognito)
+                        return try {
+                            if (!isAdBlockEnabled()) return ""
+                            val pageHost = currentPageHost.get().ifBlank { frameHost.orEmpty() }
+                            if (adBlocker.isDomainPaused(pageHost, tabId, isIncognito)) return ""
+                            val targetHost = frameHost?.takeIf { it.isNotBlank() } ?: pageHost
+                            adBlocker.getCosmeticCssForHost(targetHost, tabId, isIncognito)
+                        } catch (_: Throwable) {
+                            ""
+                        }
                     }
 
                     @JavascriptInterface
                     fun getProceduralCosmeticJs(frameHost: String?): String {
-                        if (!isAdBlockEnabled()) return ""
-                        val pageHost = currentPageHost.get().ifBlank { frameHost.orEmpty() }
-                        if (adBlocker.isDomainPaused(pageHost, tabId, isIncognito)) return ""
-                        val targetHost = frameHost?.takeIf { it.isNotBlank() } ?: pageHost
-                        return adBlocker.getProceduralCosmeticJsForHost(targetHost, tabId, isIncognito)
+                        return try {
+                            if (!isAdBlockEnabled()) return ""
+                            val pageHost = currentPageHost.get().ifBlank { frameHost.orEmpty() }
+                            if (adBlocker.isDomainPaused(pageHost, tabId, isIncognito)) return ""
+                            val targetHost = frameHost?.takeIf { it.isNotBlank() } ?: pageHost
+                            adBlocker.getProceduralCosmeticJsForHost(targetHost, tabId, isIncognito)
+                        } catch (_: Throwable) {
+                            ""
+                        }
                     }
 
                     @JavascriptInterface
                     fun getScriptlets(frameHost: String?): String {
-                        if (!isAdBlockEnabled()) return ""
-                        val pageHost = currentPageHost.get().ifBlank { frameHost.orEmpty() }
-                        if (adBlocker.isDomainPaused(pageHost, tabId, isIncognito)) return ""
-                        val targetHost = frameHost?.takeIf { it.isNotBlank() } ?: pageHost
-                        return adBlocker.getScriptletJsForHost(targetHost, tabId, isIncognito)
+                        return try {
+                            if (!isAdBlockEnabled()) return ""
+                            val pageHost = currentPageHost.get().ifBlank { frameHost.orEmpty() }
+                            if (adBlocker.isDomainPaused(pageHost, tabId, isIncognito)) return ""
+                            val targetHost = frameHost?.takeIf { it.isNotBlank() } ?: pageHost
+                            adBlocker.getScriptletJsForHost(targetHost, tabId, isIncognito)
+                        } catch (_: Throwable) {
+                            ""
+                        }
                     }
                 },
                 AdBlocker.SHIELD_BRIDGE_NAME
@@ -450,60 +483,86 @@ class WebViewPool(
                     view: WebView?,
                     request: WebResourceRequest?
                 ): WebResourceResponse? {
-                    val reqUrl = request?.url?.toString() ?: return null
-                    if (request.isForMainFrame) {
-                        val nextBase = reqUrl.substringBefore('#')
-                        val prevBase = lastMainDocumentBase.getAndSet(nextBase)
-                        if (prevBase.isNotBlank() && prevBase != nextBase) {
-                            mediaSniffer.clearTabForNavigation(tabId, reqUrl)
+                    return try {
+                        val reqUrl = request?.url?.toString() ?: return null
+                        if (request.isForMainFrame) {
+                            val nextBase = reqUrl.substringBefore('#')
+                            val prevBase = lastMainDocumentBase.getAndSet(nextBase)
+                            if (prevBase.isNotBlank() && prevBase != nextBase) {
+                                mediaSniffer.clearTabForNavigation(tabId, reqUrl)
+                            }
+                            currentPageUrl.set(reqUrl)
+                            currentPageHost.set(AdBlocker.extractHostLower(reqUrl).orEmpty())
                         }
-                        currentPageUrl.set(reqUrl)
-                        currentPageHost.set(AdBlocker.extractHostLower(reqUrl).orEmpty())
-                    }
-                    val pageUrl = currentPageUrl.get()
-                    val pageHost = currentPageHost.get().ifBlank { null }
-                    val headers = request.requestHeaders
-                    val resType = inferResourceType(request, reqUrl, headers)
+                        val pageUrl = currentPageUrl.get()
+                        val pageHost = currentPageHost.get().ifBlank { null }
+                        val headers = request.requestHeaders ?: emptyMap()
+                        val resType = inferResourceType(request, reqUrl, headers)
 
-                    // Block subresource ad/tracker requests and ad iframes
-                    if (!request.isForMainFrame && isAdBlockEnabled()) {
-                        val decision = runCatching {
-                            adBlocker.evaluateRequest(
-                                requestUrl = reqUrl,
-                                pageHost = pageHost,
-                                resourceType = resType,
-                                tabId = tabId,
-                                isIncognito = isIncognito,
-                                immediateEmit = false
-                            )
-                        }.getOrDefault(AdBlockDecision(blocked = false))
-                        if (decision.blocked) {
-                            onAdBlocked()
-                            val accept = headers["Accept"]
-                            return adBlocker.emptyBlockedResponse(resType, accept)
+                        // Block subresource ad/tracker requests and ad iframes
+                        if (!request.isForMainFrame && isAdBlockEnabled()) {
+                            val decision = runCatching {
+                                adBlocker.evaluateRequest(
+                                    requestUrl = reqUrl,
+                                    pageHost = pageHost,
+                                    resourceType = resType,
+                                    tabId = tabId,
+                                    isIncognito = isIncognito,
+                                    immediateEmit = false
+                                )
+                            }.getOrDefault(AdBlockDecision(blocked = false))
+                            if (decision.blocked) {
+                                onAdBlocked()
+                                val accept = findHeaderValue(headers, "Accept")
+                                return adBlocker.emptyBlockedResponse(resType, accept)
+                            }
                         }
-                    }
 
-                    // Sniff direct media/stream requests at network layer including extensionless Sec-Fetch-Dest=video/audio CDNs
-                    if (request.method.equals("GET", ignoreCase = true)) {
-                        val secDest = headers["Sec-Fetch-Dest"]
-                        val inferredMimeHint = when {
-                            secDest == null -> null
-                            secDest.equals("video", ignoreCase = true) -> "video/mp4"
-                            secDest.equals("audio", ignoreCase = true) -> "audio/mp4"
-                            else -> null
+                        // Sniff direct media/stream requests at network layer including extensionless Sec-Fetch-Dest=video/audio CDNs
+                        if (request.method.equals("GET", ignoreCase = true)) {
+                            val secDest = findHeaderValue(headers, "Sec-Fetch-Dest")
+                            val inferredMimeHint = when {
+                                secDest == null -> null
+                                secDest.equals("video", ignoreCase = true) -> "video/mp4"
+                                secDest.equals("audio", ignoreCase = true) -> "audio/mp4"
+                                else -> null
+                            }
+                            runCatching {
+                                mediaSniffer.inspectRequestUrl(
+                                    tabId = tabId,
+                                    url = reqUrl,
+                                    pageUrl = pageUrl,
+                                    pageTitle = currentPageTitle.get(),
+                                    mimeHint = inferredMimeHint,
+                                    pageHost = pageHost,
+                                    adAlreadyChecked = isAdBlockEnabled()
+                                )
+                            }
                         }
-                        mediaSniffer.inspectRequestUrl(
-                            tabId = tabId,
-                            url = reqUrl,
-                            pageUrl = pageUrl,
-                            pageTitle = currentPageTitle.get(),
-                            mimeHint = inferredMimeHint,
-                            pageHost = pageHost,
-                            adAlreadyChecked = isAdBlockEnabled()
-                        )
+                        super.shouldInterceptRequest(view, request)
+                    } catch (_: Throwable) {
+                        null
                     }
-                    return super.shouldInterceptRequest(view, request)
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?
+                ): Boolean {
+                    val crashedUrl = currentPageUrl.get()
+                    val didCrash = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        detail?.didCrash() == true
+                    } else {
+                        true
+                    }
+                    discardWebView(tabId, view)
+                    val description = if (didCrash) {
+                        "El motor web se detuvo inesperadamente al cargar esta página."
+                    } else {
+                        "Android cerró la pestaña para liberar memoria."
+                    }
+                    onPageError(tabId, crashedUrl, -1, description)
+                    return true
                 }
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
@@ -881,16 +940,17 @@ class WebViewPool(
     fun pauseTab(tabId: String) {
         val wv = views[tabId] ?: return
         pauseWebViewMedia(wv)
-        wv.onPause()
-        wv.pauseTimers()
+        runCatching { wv.onPause() }
     }
 
     fun resumeTab(tabId: String) {
         lastActiveMsByTab[tabId] = System.currentTimeMillis()
         backgroundTabIds.remove(tabId)
         val wv = views[tabId] ?: return
-        wv.onResume()
-        wv.resumeTimers()
+        runCatching {
+            wv.onResume()
+            wv.resumeTimers()
+        }
     }
 
     /**
@@ -908,12 +968,19 @@ class WebViewPool(
         toDiscard.forEach { discardWebView(it) }
     }
 
-    private fun discardWebView(tabId: String) {
-        val wv = views.remove(tabId) ?: return
-        lastActiveMsByTab.remove(tabId)
-        lastRequestedUrls.remove(tabId)
-        justLoadedOnCreate.remove(tabId)
-        backgroundTabIds.remove(tabId)
+    private fun discardWebView(tabId: String, expectedView: WebView? = null) {
+        val current = views[tabId]
+        val wv = if (expectedView == null || current === expectedView) {
+            views.remove(tabId)
+        } else {
+            expectedView
+        } ?: return
+        if (current === wv || expectedView == null) {
+            lastActiveMsByTab.remove(tabId)
+            lastRequestedUrls.remove(tabId)
+            justLoadedOnCreate.remove(tabId)
+            backgroundTabIds.remove(tabId)
+        }
         runCatching {
             pauseWebViewMedia(wv)
             wv.onPause()
@@ -974,19 +1041,21 @@ class WebViewPool(
         lastActiveMsByTab.remove(tabId)
         adBlocker.clearTab(tabId)
         val webView = views.remove(tabId) ?: return
-        pauseWebViewMedia(webView)
-        webView.onPause()
-        webView.stopLoading()
-        (webView.parent as? android.view.ViewGroup)?.removeView(webView)
-        if (isIncognito) {
-            webView.clearHistory()
-            webView.clearCache(true)
-            webView.clearFormData()
-            CookieManager.getInstance().removeSessionCookies(null)
-            WebStorage.getInstance().deleteAllData()
+        runCatching {
+            pauseWebViewMedia(webView)
+            webView.onPause()
+            webView.stopLoading()
+            (webView.parent as? android.view.ViewGroup)?.removeView(webView)
+            if (isIncognito) {
+                webView.clearHistory()
+                webView.clearCache(true)
+                webView.clearFormData()
+                runCatching { CookieManager.getInstance().removeSessionCookies(null) }
+                runCatching { WebStorage.getInstance().deleteAllData() }
+            }
+            webView.removeAllViews()
+            webView.destroy()
         }
-        webView.removeAllViews()
-        webView.destroy()
     }
 
     fun destroyAll() {
@@ -997,12 +1066,14 @@ class WebViewPool(
         lastActiveMsByTab.clear()
         views.keys.toList().forEach { adBlocker.clearTab(it) }
         views.values.forEach { wv ->
-            pauseWebViewMedia(wv)
-            wv.onPause()
-            wv.stopLoading()
-            (wv.parent as? android.view.ViewGroup)?.removeView(wv)
-            wv.removeAllViews()
-            wv.destroy()
+            runCatching {
+                pauseWebViewMedia(wv)
+                wv.onPause()
+                wv.stopLoading()
+                (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+                wv.removeAllViews()
+                wv.destroy()
+            }
         }
         views.clear()
     }
@@ -1016,13 +1087,21 @@ class WebViewPool(
         }
     }
 
+    private fun findHeaderValue(headers: Map<String, String>, key: String): String? {
+        headers[key]?.let { return it }
+        for ((k, v) in headers) {
+            if (k.equals(key, ignoreCase = true)) return v
+        }
+        return null
+    }
+
     private fun inferResourceType(
         request: WebResourceRequest,
         url: String,
-        headers: Map<String, String> = request.requestHeaders
+        headers: Map<String, String> = request.requestHeaders ?: emptyMap()
     ): RequestResourceType {
         if (request.isForMainFrame) return RequestResourceType.DOCUMENT
-        val dest = headers["Sec-Fetch-Dest"]
+        val dest = findHeaderValue(headers, "Sec-Fetch-Dest")
         if (dest != null) {
             when {
                 dest.equals("script", ignoreCase = true) -> return RequestResourceType.SCRIPT

@@ -76,7 +76,6 @@ import com.example.ui.passwords.PasswordsViewModel
 import com.example.ui.settings.SettingsScreen
 import com.example.ui.settings.SettingsViewModel
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.Serializable
 
@@ -151,13 +150,6 @@ fun D1dmAppRoot(container: AppContainer) {
     val updateState by appUpdateManager.state.collectAsStateWithLifecycle()
     val hasAvailableUpdate = updateState is AppUpdateState.Available ||
         updateState is AppUpdateState.ReadyToInstall
-
-    LaunchedEffect(container) {
-        val savedSettings = container.settingsRepository.settings.first()
-        if (savedSettings.customAdBlockRules.isNotBlank()) {
-            container.adBlocker.reloadRules(savedSettings.customAdBlockRules.lines())
-        }
-    }
 
     LaunchedEffect(appUpdateManager) {
         appUpdateManager.cleanupOldApks()

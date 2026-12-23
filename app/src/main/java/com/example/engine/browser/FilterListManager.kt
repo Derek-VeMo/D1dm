@@ -83,7 +83,8 @@ class FilterListManager(
         adBlocker.reloadFilterPacks(
             packRules = combinedRules,
             customRules = customRules,
-            nativeCacheFile = if (nativeReady) null else nativeCache
+            nativeCacheFile = if (nativeReady) null else nativeCache,
+            compileNative = !nativeReady
         )
         loadedStates.any { it.enabled && it.ruleCount > 0 } && !hasMissingEnabledCache
     }
@@ -386,7 +387,7 @@ class FilterListManager(
     }
 
     companion object {
-        const val DEFAULT_MAX_LINES_PER_LIST = 150_000
+        const val DEFAULT_MAX_LINES_PER_LIST = 75_000
         private const val METADATA_FILE = "metadata.json"
 
         private fun defaultStates(): List<FilterListState> = FilterListId.entries.map { id ->

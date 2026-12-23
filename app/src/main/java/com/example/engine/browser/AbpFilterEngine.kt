@@ -106,12 +106,18 @@ private class AbpPatternMatcher(
             return matchAbpGlob(url, abpGlob)
         }
         if (regex != null) {
-            return regex.containsMatchIn(url)
+            if (url.length > MAX_REGEX_URL_LENGTH) return false
+            return try {
+                regex.containsMatchIn(url)
+            } catch (_: Throwable) {
+                false
+            }
         }
         return true
     }
 
     companion object {
+        private const val MAX_REGEX_URL_LENGTH = 2048
         fun matchAbpGlob(url: String, rawPattern: String): Boolean {
             var p = rawPattern
             var mustMatchDomainBoundary = false
@@ -367,6 +373,8 @@ class AbpFilterEngine {
         compiledIndex = nextIndex
         _engineRuleStats.value = nextIndex.stats
     }
+
+    internal fun getListRulesSnapshot(): List<String> = currentListRules
 
     @Synchronized
     fun reloadFilterPacks(packRules: List<String>, customRules: List<String>? = null) {

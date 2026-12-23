@@ -3,6 +3,7 @@ package com.example.ui.browser
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.view.ViewGroup
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -305,11 +306,13 @@ fun PagePreviewSheet(
     DisposableEffect(Unit) {
         onDispose {
             previewWebView?.let { wv ->
-                wv.onPause()
-                wv.stopLoading()
-                (wv.parent as? ViewGroup)?.removeView(wv)
-                wv.removeAllViews()
-                wv.destroy()
+                runCatching {
+                    wv.onPause()
+                    wv.stopLoading()
+                    (wv.parent as? ViewGroup)?.removeView(wv)
+                    wv.removeAllViews()
+                    wv.destroy()
+                }
             }
             previewWebView = null
         }
@@ -415,6 +418,19 @@ fun PagePreviewSheet(
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 if (!url.isNullOrBlank()) currentUrl = url
                                 if (!view?.title.isNullOrBlank()) pageTitle = view?.title.orEmpty()
+                            }
+
+                            override fun onRenderProcessGone(
+                                view: WebView?,
+                                detail: RenderProcessGoneDetail?
+                            ): Boolean {
+                                runCatching {
+                                    (view?.parent as? ViewGroup)?.removeView(view)
+                                    view?.destroy()
+                                }
+                                previewWebView = null
+                                onDismiss()
+                                return true
                             }
                         }
                         webChromeClient = object : WebChromeClient() {

@@ -140,7 +140,7 @@ class SettingsViewModel(
     }
 
     fun saveAndReloadCustomRules(rawRules: String) {
-        viewModelScope.launch {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             settingsRepository.setCustomAdBlockRules(rawRules)
             adBlocker?.reloadRules(rawRules.lines())
         }
