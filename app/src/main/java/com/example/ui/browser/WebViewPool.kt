@@ -121,7 +121,8 @@ class WebViewPool(
                         val reqUrl = request.url?.toString() ?: return null
                         val headers = request.requestHeaders
                         val resType = inferResourceType(request, reqUrl, headers)
-                        if (isAdBlockEnabled() && adBlocker.evaluateRequest(reqUrl, null, resType).blocked) {
+                        val decision = runCatching { adBlocker.evaluateRequest(reqUrl, null, resType) }.getOrDefault(AdBlockDecision(blocked = false))
+                        if (decision.blocked) {
                             onAdBlocked()
                             val accept = headers["Accept"]
                             return adBlocker.emptyBlockedResponse(resType, accept)
@@ -466,14 +467,16 @@ class WebViewPool(
 
                     // Block subresource ad/tracker requests and ad iframes
                     if (!request.isForMainFrame && isAdBlockEnabled()) {
-                        val decision = adBlocker.evaluateRequest(
-                            requestUrl = reqUrl,
-                            pageHost = pageHost,
-                            resourceType = resType,
-                            tabId = tabId,
-                            isIncognito = isIncognito,
-                            immediateEmit = false
-                        )
+                        val decision = runCatching {
+                            adBlocker.evaluateRequest(
+                                requestUrl = reqUrl,
+                                pageHost = pageHost,
+                                resourceType = resType,
+                                tabId = tabId,
+                                isIncognito = isIncognito,
+                                immediateEmit = false
+                            )
+                        }.getOrDefault(AdBlockDecision(blocked = false))
                         if (decision.blocked) {
                             onAdBlocked()
                             val accept = headers["Accept"]
@@ -781,14 +784,16 @@ class WebViewPool(
                     if (!extraUrl.isNullOrBlank() &&
                         (extraUrl.startsWith("http://", true) || extraUrl.startsWith("https://", true))
                     ) {
-                        if (isAdBlockEnabled() && adBlocker.evaluateRequest(
+                        val decision = runCatching {
+                            adBlocker.evaluateRequest(
                                 requestUrl = extraUrl,
                                 pageHost = pageHost,
                                 resourceType = RequestResourceType.POPUP,
                                 tabId = tabId,
                                 isIncognito = isIncognito
-                            ).blocked
-                        ) {
+                            )
+                        }.getOrDefault(AdBlockDecision(blocked = false))
+                        if (decision.blocked) {
                             onAdBlocked()
                             onPopupBlocked()
                             return false
