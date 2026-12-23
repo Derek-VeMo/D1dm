@@ -1,0 +1,8 @@
+C:\Users\Dell Precision 7520\Documents\GitHub\D1dm\native\adblock_jni\target\debug\build\rmp-serde/b9ea97176ecd10bd\out\rmp_serde-b9ea97176ecd10bd.d: C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\rmp-serde-0.15.5\src\lib.rs C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\rmp-serde-0.15.5\src\config.rs C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\rmp-serde-0.15.5\src\decode.rs C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\rmp-serde-0.15.5\src\encode.rs
+
+C:\Users\Dell Precision 7520\Documents\GitHub\D1dm\native\adblock_jni\target\debug\build\rmp-serde/b9ea97176ecd10bd\out\librmp_serde-b9ea97176ecd10bd.rmeta: C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\rmp-serde-0.15.5\src\lib.rs C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\rmp-serde-0.15.5\src\config.rs C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\rmp-serde-0.15.5\src\decode.rs C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\rmp-serde-0.15.5\src\encode.rs
+
+C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\rmp-serde-0.15.5\src\lib.rs:
+C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\rmp-serde-0.15.5\src\config.rs:
+C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\rmp-serde-0.15.5\src\decode.rs:
+C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\rmp-serde-0.15.5\src\encode.rs:

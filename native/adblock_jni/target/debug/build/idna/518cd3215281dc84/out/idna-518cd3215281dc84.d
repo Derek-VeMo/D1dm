@@ -1,0 +1,8 @@
+C:\Users\Dell Precision 7520\Documents\GitHub\D1dm\native\adblock_jni\target\debug\build\idna/518cd3215281dc84\out\idna-518cd3215281dc84.d: C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\idna-0.2.3\src\lib.rs C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\idna-0.2.3\src\punycode.rs C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\idna-0.2.3\src\uts46.rs C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\idna-0.2.3\src\uts46_mapping_table.rs
+
+C:\Users\Dell Precision 7520\Documents\GitHub\D1dm\native\adblock_jni\target\debug\build\idna/518cd3215281dc84\out\libidna-518cd3215281dc84.rmeta: C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\idna-0.2.3\src\lib.rs C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\idna-0.2.3\src\punycode.rs C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\idna-0.2.3\src\uts46.rs C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\idna-0.2.3\src\uts46_mapping_table.rs
+
+C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\idna-0.2.3\src\lib.rs:
+C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\idna-0.2.3\src\punycode.rs:
+C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\idna-0.2.3\src\uts46.rs:
+C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\idna-0.2.3\src\uts46_mapping_table.rs:

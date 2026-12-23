@@ -23,16 +23,21 @@ class D1dmApplication : Application() {
         DownloadWorker.ensureNotificationChannel(this)
         FilterListUpdateWorker.schedulePeriodic(this)
         appScope.launch {
-            container.downloadRepository.recoverOnStartup()
-            val customRules = runCatching {
-                container.settingsRepository.settings.first()
-                    .customAdBlockRules
-                    .takeIf { it.isNotBlank() }
-                    ?.lines()
-            }.getOrNull()
-            val cacheReady = container.filterListManager.initializeFromCache(customRules)
-            if (!cacheReady || container.filterListManager.hasMissingEnabledCaches()) {
-                FilterListUpdateWorker.enqueueInitialSyncIfNeeded(this@D1dmApplication)
+            runCatching {
+                container.downloadRepository.recoverOnStartup()
+                val customRules = runCatching {
+                    container.settingsRepository.settings.first()
+                        .customAdBlockRules
+                        .takeIf { it.isNotBlank() }
+                        ?.lines()
+                }.getOrNull()
+                val cacheReady = container.filterListManager.initializeFromCache(customRules)
+                if (!cacheReady || container.filterListManager.hasMissingEnabledCaches()) {
+                    FilterListUpdateWorker.enqueueInitialSyncIfNeeded(this@D1dmApplication)
+                }
+            }.getOrElse {
+                // Gracefully handle initialization failure - continue with default settings
+                // Log the error if needed
             }
         }
     }

@@ -1,0 +1,12 @@
+C:\Users\Dell Precision 7520\Documents\GitHub\D1dm\native\adblock_jni\target\debug\build\serde/7eca3800a5d48dd5\out\serde-7eca3800a5d48dd5.d: C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.230\src\lib.rs C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.230\src\integer128.rs C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.230\src\private\mod.rs C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.230\src\private\de.rs C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.230\src\private\ser.rs C:\Users\Dell\ Precision\ 7520\Documents\GitHub\D1dm\native\adblock_jni\target\debug\build\serde/17743218d1ea80ca\out/private.rs
+
+C:\Users\Dell Precision 7520\Documents\GitHub\D1dm\native\adblock_jni\target\debug\build\serde/7eca3800a5d48dd5\out\libserde-7eca3800a5d48dd5.rmeta: C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.230\src\lib.rs C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.230\src\integer128.rs C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.230\src\private\mod.rs C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.230\src\private\de.rs C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.230\src\private\ser.rs C:\Users\Dell\ Precision\ 7520\Documents\GitHub\D1dm\native\adblock_jni\target\debug\build\serde/17743218d1ea80ca\out/private.rs
+
+C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.230\src\lib.rs:
+C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.230\src\integer128.rs:
+C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.230\src\private\mod.rs:
+C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.230\src\private\de.rs:
+C:\Users\Dell\ Precision\ 7520\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.230\src\private\ser.rs:
+C:\Users\Dell\ Precision\ 7520\Documents\GitHub\D1dm\native\adblock_jni\target\debug\build\serde/17743218d1ea80ca\out/private.rs:
+
+# env-dep:OUT_DIR=C:\\Users\\Dell Precision 7520\\Documents\\GitHub\\D1dm\\native\\adblock_jni\\target\\debug\\build\\serde/17743218d1ea80ca\\out
