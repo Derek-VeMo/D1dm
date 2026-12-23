@@ -173,8 +173,9 @@ class WebViewPool(
                 setSupportZoom(true)
                 builtInZoomControls = true
                 displayZoomControls = false
-                useWideViewPort = true
-                loadWithOverviewMode = true
+                useWideViewPort = isDesktopMode
+                loadWithOverviewMode = isDesktopMode
+                textZoom = 100
                 layoutAlgorithm = WebSettings.LayoutAlgorithm.NORMAL
                 mediaPlaybackRequiresUserGesture = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
@@ -841,7 +842,8 @@ class WebViewPool(
         desktopModeByTab[tabId] = isDesktopMode
         val wv = views[tabId] ?: return
         wv.settings.userAgentString = resolveUserAgent(wv.context, isDesktopMode)
-        wv.settings.loadWithOverviewMode = true
+        wv.settings.useWideViewPort = isDesktopMode
+        wv.settings.loadWithOverviewMode = isDesktopMode
         if (reloadIfLoaded) {
             wv.reload()
         }

@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 [dependencies]
 adblock = { version = "0.8", features = ["full-regex-handling"] }
 jni = "0.21"
+rmp = "=0.8.14"
 
 [profile.release]
 opt-level = 3

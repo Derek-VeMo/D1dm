@@ -1,4 +1,4 @@
-use adblock::engine::Engine;
+use adblock::Engine;
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
 use jni::objects::{JByteArray, JClass, JString};
@@ -51,7 +51,9 @@ pub extern "C" fn Java_com_example_engine_browser_NativeAdBlockEngine_nativeSeri
         return std::ptr::null_mut();
     }
     let engine = unsafe { &*(engine_ptr as *const Engine) };
-    let bytes = engine.serialize();
+    let Ok(bytes) = engine.serialize_raw() else {
+        return std::ptr::null_mut();
+    };
     match env.byte_array_from_slice(&bytes) {
         Ok(arr) => arr.into_raw(),
         Err(_) => std::ptr::null_mut(),
